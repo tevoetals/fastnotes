@@ -45,6 +45,11 @@
     <keyword xml:lang="pt-BR">anotações</keyword>
   </keywords>
   <releases>
+    <release version="0.8.0" date="2026-12-10">
+      <description>
+        <p>Roda de cores com OK e Cancelar (clicar e arrastar ajusta), largura própria para cada página, toggles que aceitam colar e arrastar linhas para dentro, e melhorias no texto do desenho.</p>
+      </description>
+    </release>
     <release version="0.7.1" date="2026-11-02">
       <description>
         <p>Fundo transparente agora funciona também ao trocar o fundo com a nota já aberta (antes ficava preto).</p>
