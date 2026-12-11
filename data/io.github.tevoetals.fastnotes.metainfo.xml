@@ -45,6 +45,11 @@
     <keyword xml:lang="pt-BR">anotações</keyword>
   </keywords>
   <releases>
+    <release version="0.9.1" date="2026-12-10">
+      <description>
+        <p>O código hex da roda de cores agora é um campo editável: clique para digitar por cima, Ctrl+V cola e Ctrl+C copia.</p>
+      </description>
+    </release>
     <release version="0.9.0" date="2026-12-10">
       <description>
         <p>Barras de rolagem (entre páginas e vertical), Alt+1…9 e Alt+←/→ centralizam a página, lixeira para apagar uma página e clique na alça da linha abre o menu.</p>
