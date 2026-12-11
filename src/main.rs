@@ -289,8 +289,12 @@ struct Picker {
     a: f32,
     /// `true`: fundo da nota; `false`: cor da seleção.
     bg: bool,
-    /// Hex sendo digitado (depois de `#`).
+    /// Hex sendo digitado (campo do hex com foco: clique nele ou `#`).
     typed: Option<String>,
+    /// Texto do campo todo selecionado (digitar ou colar substitui).
+    typed_all: bool,
+    /// Campo do hex (clique para editar).
+    hex_box: Rect,
     /// Controle sendo arrastado (a cor só muda clicando e arrastando).
     drag: Option<PickPart>,
     panel: Rect,
@@ -314,7 +318,7 @@ enum PickPart {
 impl Picker {
     fn new(rgb: u32, a: f32, bg: bool) -> Picker {
         let (h, s, v) = rgb_to_hsv(rgb);
-        Picker { h, s, v, a, bg, typed: None, drag: None, panel: Rect::default(), center: (0, 0), radius: 1, bar: Rect::default(), alpha_bar: Rect::default(), ok_btn: Rect::default(), cancel_btn: Rect::default(), hot: 0 }
+        Picker { h, s, v, a, bg, typed: None, typed_all: false, hex_box: Rect::default(), drag: None, panel: Rect::default(), center: (0, 0), radius: 1, bar: Rect::default(), alpha_bar: Rect::default(), ok_btn: Rect::default(), cancel_btn: Rect::default(), hot: 0 }
     }
     fn hex(&self) -> u32 {
         pk_hex(self.h, self.s, self.v)
@@ -333,6 +337,39 @@ impl Picker {
         };
         let v = u32::from_str_radix(&full, 16).ok()?;
         Some(if full.len() == 6 { v << 8 | 0xff } else { v })
+    }
+    /// Hex mostrado agora (sem `#`): o digitado ou o da roda.
+    fn shown_hex(&self) -> String {
+        if let Some(t) = &self.typed {
+            return t.clone();
+        }
+        let aa = (self.a * 255.0).round() as u32;
+        if self.bg && aa != 255 { format!("{:06x}{aa:02x}", self.hex()) } else { format!("{:06x}", self.hex()) }
+    }
+    /// Abre o campo com o hex atual todo selecionado.
+    fn focus_hex(&mut self) {
+        self.typed = Some(self.shown_hex());
+        self.typed_all = true;
+    }
+    /// Põe no campo um hex vindo de fora (colado): aceita `#`, espaços,
+    /// `0x` e nomes de cor. Devolve se ficou válido.
+    fn set_typed(&mut self, text: &str) -> bool {
+        let t = text.trim();
+        let named = md::named_color(t);
+        let t = t.trim_start_matches('#');
+        let t = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")).unwrap_or(t);
+        let hex: String = match named {
+            Some(h) => format!("{h:06x}"),
+            None => t.chars().filter(|c| !c.is_whitespace()).take_while(|c| c.is_ascii_hexdigit()).take(8).collect::<String>().to_ascii_lowercase(),
+        };
+        self.typed = Some(hex);
+        self.typed_all = false;
+        if let Some(v) = self.typed_rgba() {
+            self.set_rgba(if self.bg { v } else { v | 0xff });
+            true
+        } else {
+            false
+        }
     }
     /// Põe a roda na cor RRGGBBAA.
     fn set_rgba(&mut self, c: u32) {
@@ -4447,6 +4484,8 @@ impl Ui {
         let (h, sat, v, a, bg_mode) = (pk.h, pk.s, pk.v, pk.a, pk.bg);
         let typed = pk.typed.clone();
         let typed_ok = pk.typed_rgba().is_some();
+        let typed_all = pk.typed_all;
+        let shown = pk.shown_hex();
         let radius = self.px(WHEEL_R);
         let pad = self.px(SP4);
         let bar_w = self.px(SP4);
@@ -4454,9 +4493,9 @@ impl Ui {
         let bars = if bg_mode { 2 } else { 1 };
         let pw = pad * (3 + bars) + radius * 2 + bar_w * bars + info_w;
         let hints: &[&str] = if bg_mode {
-            &["Fundo da nota", "clique e arraste: ajusta", "#: digitar hex (rrggbbaa)", "T: transparente · 0: preto"]
+            &["Fundo da nota", "clique e arraste: ajusta", "hex: clique, cole ou copie", "T: transparente · 0: preto"]
         } else {
-            &["clique e arraste: ajusta", "#: digitar hex", "0: remover cor"]
+            &["clique e arraste: ajusta", "hex: clique, cole ou copie", "0: remover cor"]
         };
         let sw = self.px(48.0);
         let line_h = self.px(18.0);
@@ -4549,16 +4588,25 @@ impl Ui {
             canvas.rounded_rect(swatch.x, swatch.y, sw, sw, self.px(RADIUS), rgb(r0, g0, b0));
         }
         canvas.dark_ink = ink;
-        let hex_text = match &typed {
-            Some(t) => format!("#{t}▏"),
-            None if bg_mode => {
-                let aa = (a * 255.0).round() as u32;
-                if aa == 255 { format!("#{hex:06x}") } else { format!("#{hex:06x}{aa:02x}") }
-            }
-            None => format!("#{hex:06x}"),
-        };
+        // Campo do hex: clique para editar, colar (Ctrl+V) ou copiar (Ctrl+C).
+        let _ = hex;
+        let hex_text = format!("#{shown}");
         let hex_color = if typed.is_some() && !typed_ok { DIM } else { WHITE };
-        self.label(canvas, &hex_text, ix + sw + self.px(SP3), cy - radius + sw / 2, 14.0, Weight::SEMIBOLD, hex_color, 0, None);
+        let hb_x = ix + sw + self.px(SP2);
+        let hb = Rect::new(hb_x, cy - radius + sw / 2 - self.px(14.0), (panel.right() - pad - hb_x).max(self.px(40.0)), self.px(28.0));
+        let focused = typed.is_some();
+        let hov_box = hb.contains(self.hover.0, self.hover.1);
+        canvas.rounded_rect(hb.x, hb.y, hb.w, hb.h, self.px(RADIUS_SM), white(if focused { 0x1c } else if hov_box { 0x14 } else { 0x0a }));
+        canvas.stroke_rect(hb.x, hb.y, hb.w, hb.h, 1, if focused { rgb(0x4d, 0xab, 0xf7) } else { BORDER });
+        let tx = hb.x + self.px(SP2);
+        let tw = self.text_w_cached(&hex_text, 14.0);
+        if focused && typed_all && !shown.is_empty() {
+            canvas.rect(tx - 1, hb.y + self.px(5.0), tw + 2, hb.h - self.px(10.0), rgba(0x4d, 0xab, 0xf7, 0x70));
+        }
+        self.label(canvas, &hex_text, tx, hb.y + hb.h / 2, 14.0, Weight::SEMIBOLD, hex_color, 0, None);
+        if focused && !typed_all {
+            canvas.rect(tx + tw + 1, hb.y + self.px(6.0), self.px(1.5).max(1), hb.h - self.px(12.0), WHITE);
+        }
         let hy = cy - radius + sw + self.px(SP3);
         for (i, t) in hints.iter().enumerate() {
             let (c, wgt) = if bg_mode && i == 0 { (WHITE, Weight::SEMIBOLD) } else { (DIM, Weight::NORMAL) };
@@ -4584,6 +4632,7 @@ impl Ui {
             pk.alpha_bar = alpha_bar;
             pk.ok_btn = ok_btn;
             pk.cancel_btn = cancel_btn;
+            pk.hex_box = hb;
         }
     }
 
@@ -7378,16 +7427,55 @@ impl App {
     fn picker_key(&mut self, sym: Keysym, ch: Option<char>, digit: Option<u8>, m: &Modifiers) {
         let Some(pk) = self.ui.picker.as_mut() else { return };
         let bg = pk.bg;
+        // Copiar / colar / selecionar tudo valem com o campo fechado também.
+        if m.ctrl && !m.alt && !m.shift {
+            match ch.map(|c| c.to_ascii_lowercase()) {
+                Some('c') | Some('x') => {
+                    let text = format!("#{}", pk.shown_hex());
+                    if ch == Some('x') {
+                        pk.typed = Some(String::new());
+                        pk.typed_all = false;
+                    }
+                    self.copy_text(text);
+                    self.request_redraw();
+                    return;
+                }
+                Some('v') => {
+                    // O colado chega por paste_done, que vê a roda aberta.
+                    self.paste(false);
+                    return;
+                }
+                Some('a') => {
+                    pk.focus_hex();
+                    self.request_redraw();
+                    return;
+                }
+                _ => {}
+            }
+        }
         if let Some(t) = pk.typed.as_mut() {
+            let all = std::mem::take(&mut pk.typed_all);
             match (sym, ch) {
+                (Keysym::BackSpace | Keysym::Delete, _) if all => t.clear(),
                 (Keysym::BackSpace, _) => {
                     if t.pop().is_none() {
                         pk.typed = None;
                     }
                 }
-                (_, Some(c)) if c.is_ascii_hexdigit() && t.len() < 8 => t.push(c.to_ascii_lowercase()),
+                (Keysym::Left | Keysym::Right | Keysym::Home | Keysym::End, _) => {}
+                (_, Some(c)) if c.is_ascii_hexdigit() && !m.ctrl => {
+                    if all {
+                        t.clear();
+                    }
+                    if t.len() < 8 {
+                        t.push(c.to_ascii_lowercase());
+                    }
+                }
                 (_, Some('#')) => t.clear(),
-                _ => return self.picker_key_base(sym, ch, digit, m, bg),
+                _ => {
+                    pk.typed_all = all;
+                    return self.picker_key_base(sym, ch, digit, m, bg);
+                }
             }
             if let Some(v) = pk.typed_rgba() {
                 pk.set_rgba(if bg { v } else { v | 0xff });
@@ -7411,7 +7499,7 @@ impl App {
             (_, Some(0), _) => self.remove_color(),
             (_, _, Some('#')) => {
                 if let Some(pk) = self.ui.picker.as_mut() {
-                    pk.typed = Some(String::new());
+                    pk.focus_hex();
                 }
                 self.request_redraw();
             }
@@ -7952,6 +8040,11 @@ impl App {
 
     fn copy(&mut self) -> bool {
         let Some(text) = self.ui.tab().editor.copy_selection() else { return false };
+        self.copy_text(text)
+    }
+
+    /// Põe `text` na área de transferência.
+    fn copy_text(&mut self, text: String) -> bool {
         let (Some(ddm), Some(dd)) = (&self.ddm, &self.data_device) else { return false };
         let src = ddm.create_copy_paste_source(&self.qh, MIMES);
         src.set_selection(dd, self.last_serial);
@@ -8286,6 +8379,14 @@ impl App {
 
     fn paste_done(&mut self, bytes: Vec<u8>, kind: PasteKind) {
         match kind {
+            PasteKind::Text if self.ui.picker.is_some() => {
+                let text = String::from_utf8_lossy(&bytes).into_owned();
+                if let Some(pk) = self.ui.picker.as_mut() {
+                    pk.set_typed(&text);
+                }
+                self.update_preview();
+                self.request_redraw();
+            }
             PasteKind::Text => {
                 let text = String::from_utf8_lossy(&bytes).into_owned();
                 let text = self.indent_paste_for_toggle(&text);
@@ -9062,8 +9163,17 @@ impl App {
     /// começam um arraste, fora do painel aplica.
     fn picker_press(&mut self, px: i32, py: i32) {
         let Some(pk) = self.ui.picker.as_ref() else { return };
-        let (ok, cancel, panel) = (pk.ok_btn, pk.cancel_btn, pk.panel);
-        if ok.contains(px, py) {
+        let (ok, cancel, panel, hex_box) = (pk.ok_btn, pk.cancel_btn, pk.panel, pk.hex_box);
+        if hex_box.contains(px, py) {
+            if let Some(pk) = self.ui.picker.as_mut() {
+                if pk.typed.is_some() && pk.typed_all {
+                    pk.typed_all = false;
+                } else {
+                    pk.focus_hex();
+                }
+            }
+            self.request_redraw();
+        } else if ok.contains(px, py) {
             self.apply_picker();
         } else if cancel.contains(px, py) {
             self.close_picker();
@@ -9091,11 +9201,11 @@ impl App {
         if let Some(pk) = self.ui.picker.as_ref() {
             self.ui.hover = (px, py);
             let drag = pk.drag;
-            let hot = if pk.ok_btn.contains(px, py) { 1 } else if pk.cancel_btn.contains(px, py) { 2 } else { 0 };
+            let hot = if pk.ok_btn.contains(px, py) { 1 } else if pk.cancel_btn.contains(px, py) { 2 } else if pk.hex_box.contains(px, py) { 3 } else { 0 };
             match drag {
                 Some(part) => self.picker_set(part, px, py),
                 None => {
-                    let icon = if hot > 0 { CursorIcon::Pointer } else if self.picker_part_at(px, py).is_some() { CursorIcon::Crosshair } else { CursorIcon::Default };
+                    let icon = if hot == 3 { CursorIcon::Text } else if hot > 0 { CursorIcon::Pointer } else if self.picker_part_at(px, py).is_some() { CursorIcon::Crosshair } else { CursorIcon::Default };
                     self.set_cursor_icon(icon);
                     // Passar o mouse não muda a cor; só o realce dos botões.
                     if let Some(pk) = self.ui.picker.as_mut().filter(|pk| pk.hot != hot) {

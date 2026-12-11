@@ -84,7 +84,7 @@ de novo sobre um trecho já formatado remove a formatação.
 | `Ctrl+Shift+S` | ~~riscado~~ | `~~texto~~` |
 | `Ctrl+E` | `código` | `` `texto` `` |
 | `Ctrl+K` | link | `[texto](https://)` (edite a URL) |
-| `Ctrl+Shift+C` | cor: abre a roda de cores: clique e arraste ajusta, **OK**/`Enter` aplica, **0** remove, `#` digita o hex | `{#ff8800 texto}` |
+| `Ctrl+Shift+C` | cor: abre a roda de cores: clique e arraste ajusta, **OK**/`Enter` aplica, **0** remove, campo do hex editável (clique, cole, copie) | `{#ff8800 texto}` |
 | `Ctrl+Shift+B` | fundo da nota: cor, opacidade, `T` transparente, **0** preto | (fora do `.md`) |
 
 Os marcadores ficam visíveis só na linha onde está o cursor; nas outras
@@ -276,8 +276,14 @@ o mouse não muda nada: **clique e arraste** na roda (matiz e saturação) e dep
 na barra ao lado (brilho), um ajuste de cada vez; a seleção já mostra a cor
 como prévia. Para terminar, clique em **OK**, aperte `Enter` ou clique fora da
 roda; **Cancelar** (ou `Esc`) desfaz tudo. `0` remove a cor da seleção. Sem
-seleção, a cor vale para o que você digitar em seguida. Para uma cor exata,
-aperte `#` e digite o hex (`#4dabf7`).
+seleção, a cor vale para o que você digitar em seguida.
+
+**Campo do hex:** ao lado da amostra fica o código da cor (`#4dabf7`), numa
+caixa editável. Clique nela (ou aperte `#`) e o código fica todo selecionado:
+digite por cima, apague com `Backspace` ou cole com `Ctrl+V` (aceita `#`,
+maiúsculas, espaços e nomes como `azul`). `Ctrl+C` copia o código da cor
+atual e `Ctrl+A` seleciona o campo. A roda acompanha assim que o código fica
+válido.
 
 No arquivo fica `{#rrggbb texto}`; os marcadores nunca aparecem na tela, só o
 texto colorido. Pode envolver parte de uma palavra (`pal{#6ea8ff avr}a`) e
@@ -294,7 +300,7 @@ arraste em cada controle; a janela inteira já mostra a prévia.
 | Na roda do fundo | Faz |
 |---|---|
 | clicar e arrastar na roda / barra de brilho / barra de opacidade | escolhe a cor (prévia ao vivo) |
-| `#` e o hex | cor exata: `#1e3a5f`, `#fff8dc`, `#00000080` (meio transparente), `#fff` |
+| campo do hex (clique, `#`, `Ctrl+V` / `Ctrl+C`) | cor exata: `#1e3a5f`, `#fff8dc`, `#00000080` (meio transparente), `#fff` |
 | `T` | opacidade zero: **fundo totalmente transparente** |
 | `0` | volta ao preto padrão |
 | **OK**, `Enter` ou clicar fora / **Cancelar** ou `Esc` | aplica / cancela |

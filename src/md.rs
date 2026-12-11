@@ -870,7 +870,7 @@ fn parse_color_open(s: &str) -> Option<(u32, usize)> {
     Some((color, 1 + name_len + 1))
 }
 
-fn named_color(name: &str) -> Option<u32> {
+pub fn named_color(name: &str) -> Option<u32> {
     Some(match name.to_ascii_lowercase().as_str() {
         "red" | "vermelho" => 0xff5555,
         "green" | "verde" => 0x55e07a,
