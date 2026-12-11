@@ -120,8 +120,6 @@ const CELL_PAD_Y: f32 = 0.375;
 const CELL_MIN_W: f32 = 3.0;
 const HEADING_LEADING: f32 = 1.25;
 const UI_LEADING: f32 = 1.35;
-/// Medida (largura da coluna de texto) em em: ~70 caracteres na Inter.
-const MEASURE_EM: f32 = 38.0;
 /// Página mais estreita permitida ao arrastar a borda (em).
 const PAGE_MIN_EM: f32 = 20.0;
 const PAGE_MAX_EM: f32 = 160.0;
@@ -293,17 +291,30 @@ struct Picker {
     bg: bool,
     /// Hex sendo digitado (depois de `#`).
     typed: Option<String>,
+    /// Controle sendo arrastado (a cor só muda clicando e arrastando).
+    drag: Option<PickPart>,
     panel: Rect,
     center: (i32, i32),
     radius: i32,
     bar: Rect,
     alpha_bar: Rect,
+    ok_btn: Rect,
+    cancel_btn: Rect,
+    /// Botão sob o mouse: 1 = OK, 2 = Cancelar.
+    hot: u8,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum PickPart {
+    Wheel,
+    Bright,
+    Alpha,
 }
 
 impl Picker {
     fn new(rgb: u32, a: f32, bg: bool) -> Picker {
         let (h, s, v) = rgb_to_hsv(rgb);
-        Picker { h, s, v, a, bg, typed: None, panel: Rect::default(), center: (0, 0), radius: 1, bar: Rect::default(), alpha_bar: Rect::default() }
+        Picker { h, s, v, a, bg, typed: None, drag: None, panel: Rect::default(), center: (0, 0), radius: 1, bar: Rect::default(), alpha_bar: Rect::default(), ok_btn: Rect::default(), cancel_btn: Rect::default(), hot: 0 }
     }
     fn hex(&self) -> u32 {
         pk_hex(self.h, self.s, self.v)
@@ -1069,6 +1080,8 @@ struct Tab {
     timer_work: u32,
     /// Cor de fundo desta nota (RRGGBBAA; alfa < ff = janela transparente).
     bg: u32,
+    /// Larguras das páginas como estão gravadas em `larguras`.
+    saved_ems: Vec<Option<f32>>,
 }
 
 impl std::ops::Deref for Tab {
@@ -1086,6 +1099,8 @@ impl std::ops::DerefMut for Tab {
 
 /// Uma página: editor, desfazer e layout próprios.
 struct Page {
+    /// Largura própria desta página (em); `None` = a largura padrão.
+    em: Option<f32>,
     editor: Editor<'static>,
     undo: Undo,
     /// (palavras, caracteres) desta página; `None` depois de uma edição.
@@ -1358,6 +1373,35 @@ impl Tab {
             chars: 0,
             timer_work: 0,
             bg: store::DEFAULT_BG,
+            saved_ems: Vec::new(),
+        }
+    }
+
+    /// Larguras próprias das páginas (sem os `None` do fim).
+    fn ems(&self) -> Vec<Option<f32>> {
+        let mut v: Vec<Option<f32>> = self.pages.iter().map(|p| p.em).collect();
+        while v.last() == Some(&None) {
+            v.pop();
+        }
+        v
+    }
+
+    /// Aplica as larguras lidas de `larguras`.
+    fn set_ems(&mut self, ems: Vec<Option<f32>>) {
+        for (i, pg) in self.pages.iter_mut().enumerate() {
+            pg.em = ems.get(i).copied().flatten().map(|e| e.clamp(PAGE_MIN_EM, PAGE_MAX_EM));
+        }
+        self.saved_ems = self.ems();
+    }
+
+    /// Grava as larguras das páginas se mudaram (só notas com arquivo).
+    fn save_ems(&mut self, store: &Store) {
+        let ems = self.ems();
+        if ems != self.saved_ems {
+            if let Some(p) = &self.path {
+                store.set_widths(p, &ems);
+                self.saved_ems = ems;
+            }
         }
     }
 
@@ -1432,6 +1476,7 @@ impl Tab {
     fn save(&mut self, store: &Store) -> bool {
         let text = self.text();
         if text == self.saved_text {
+            self.save_ems(store);
             return false;
         }
         if text.trim().is_empty() {
@@ -1458,6 +1503,7 @@ impl Tab {
                 }
                 self.disk_mtime = file_mtime(&path);
                 self.saved_text = text;
+                self.save_ems(store);
                 self.status = if std::mem::take(&mut self.conflict) {
                     format!("salvo · {} · a versão de fora está na lixeira", store::now_hm())
                 } else {
@@ -1476,6 +1522,7 @@ impl Page {
         b.set_wrap(Wrap::WordOrGlyph);
         b.set_tab_width(4);
         Page {
+            em: None,
             editor: Editor::new(b),
             undo: Undo::default(),
             editor_size: (0.0, 0.0),
@@ -1567,6 +1614,75 @@ impl Page {
 
     fn line_text(&self, i: usize) -> String {
         self.editor.with_buffer(|b| b.lines.get(i).map(|l| l.text().to_string()).unwrap_or_default())
+    }
+
+    /// A linha pode ser arrastada pela alça ⠿ (não faz parte de tabela,
+    /// colunas, código, desenho nem está escondida).
+    fn draggable(&self, i: usize) -> bool {
+        self.lines.get(i).is_some_and(|l| {
+            !l.folded
+                && l.col.is_none()
+                && l.draw.is_none()
+                && !matches!(l.block, Block::Table | Block::TableSep | Block::Fence | Block::Code | Block::ColStart | Block::ColSep | Block::ColEnd | Block::Draw | Block::Image)
+        })
+    }
+
+    /// Linha de estrutura (tabela, código, colunas, desenho): não dá para
+    /// soltar linhas entre duas delas.
+    fn structural(&self, i: usize) -> bool {
+        self.lines.get(i).is_some_and(|l| {
+            l.col.is_some() || l.draw.is_some() || matches!(l.block, Block::Table | Block::TableSep | Block::Fence | Block::Code | Block::ColStart | Block::ColSep | Block::Draw)
+        })
+    }
+
+    /// Cabeçalho do toggle mais próximo que contém a linha `i` (recuada sob
+    /// ele). Linha vazia sem recuo não está em toggle nenhum.
+    fn toggle_parent(&self, i: usize) -> Option<usize> {
+        self.editor.with_buffer(|b| {
+            let ws = |t: &str| t.len() - t.trim_start_matches([' ', '\t']).len();
+            let mut ind = ws(b.lines.get(i)?.text());
+            for k in (0..i).rev() {
+                if ind == 0 {
+                    return None;
+                }
+                let t = b.lines[k].text();
+                if t.trim().is_empty() {
+                    continue;
+                }
+                let wk = ws(t);
+                if wk < ind {
+                    if matches!(self.lines.get(k).map(|l| l.block), Some(Block::Toggle(_))) {
+                        return Some(k);
+                    }
+                    ind = wk;
+                }
+            }
+            None
+        })
+    }
+
+    /// Última linha do conteúdo do toggle cujo cabeçalho é `h` (ou o próprio `h`).
+    fn toggle_end(&self, h: usize) -> usize {
+        self.editor.with_buffer(|b| {
+            let ws = |t: &str| t.len() - t.trim_start_matches([' ', '\t']).len();
+            let base = ws(b.lines[h].text());
+            let mut last = h;
+            for (j, l) in b.lines.iter().enumerate().skip(h + 1) {
+                let t = l.text();
+                if t.trim().is_empty() {
+                    // Linha só de espaços recuada também é conteúdo.
+                    if ws(t) > base {
+                        last = j;
+                    }
+                    continue;
+                }
+                if ws(t) <= base {
+                    break;
+                }
+                last = j;
+            }
+            last
+        })
     }
 
     fn end_cursor(&self) -> Cursor {
@@ -2308,7 +2424,8 @@ struct Hits {
     /// Área de cada página visível (para clicar e rolar nela).
     pages: Vec<(Rect, usize)>,
     /// Alças da borda direita das páginas.
-    page_grips: Vec<Rect>,
+    /// Bordas direitas das páginas: (alça, índice da página).
+    page_grips: Vec<(Rect, usize)>,
     /// Botão "+" depois da última página.
     page_add: Rect,
     /// Desenhos da página atual: área na tela, linha da cerca, px por unidade.
@@ -2317,6 +2434,20 @@ struct Hits {
     draw_btns: Vec<(Rect, DrawBtn)>,
     /// Barra e painel do desenho em edição (cliques ali não desenham).
     draw_panels: Vec<Rect>,
+    /// Linhas arrastáveis da página atual: (linha, topo, base, altura da 1ª fileira).
+    line_rows: Vec<(usize, i32, i32, i32)>,
+    /// Alça ⠿ da linha sob o mouse: (área, linha).
+    line_grip: Option<(Rect, usize)>,
+}
+
+/// Arraste de linhas pela alça ⠿: linhas `a..=b` (a linha e o que está
+/// recuado sob ela) vão para antes da linha `gap`, com recuo `indent`.
+struct LineDrag {
+    a: usize,
+    b: usize,
+    target: Option<(usize, usize)>,
+    /// Indicador de onde cai: (x, y, largura).
+    bar: Option<(i32, i32, i32)>,
 }
 
 /// Botões da barra de ferramentas e do painel de propriedades do desenho.
@@ -2387,12 +2518,17 @@ struct Ui {
     col_hover: Option<(usize, usize)>,
     /// Arraste de um divisor de colunas em andamento.
     col_drag: Option<ColDrag>,
-    /// Largura das páginas (em da fonte do corpo).
+    /// Largura padrão das páginas (em da fonte do corpo); cada página pode
+    /// ter a sua (`Page::em`, gravada por nota em `larguras`).
     page_em: f32,
     ctx: Option<Ctx>,
-    /// Arraste da borda da página: (x inicial, largura inicial em px).
-    page_drag: Option<(i32, f32)>,
-    page_hover: bool,
+    /// Arraste da borda da página: (x inicial, largura inicial em px, página).
+    page_drag: Option<(i32, f32, usize)>,
+    /// Página cuja borda direita está sob o mouse.
+    page_hover: Option<usize>,
+    /// Linha sob o mouse (mostra a alça ⠿ para arrastá-la).
+    line_hover: Option<usize>,
+    line_drag: Option<LineDrag>,
     /// Imagem selecionada (linha, início do marcador): borda fina, sem cursor de texto.
     img_sel: Option<(usize, usize)>,
     /// Imagem sob o mouse (mesma chave).
@@ -2405,6 +2541,8 @@ struct Ui {
     mem_tab: usize,
     /// Desenho em edição.
     draw_ed: Option<DrawEdit>,
+    /// Ferramenta, estilo e trava da última edição de desenho (voltam na próxima).
+    draw_last: Option<(draw::Tool, draw::Style, bool)>,
     /// Textos de desenhos já moldados: (chave, buffer, largura).
     draw_texts: Vec<(u64, Buffer, f32)>,
     glyphs: Option<Glyphs>,
@@ -2425,6 +2563,22 @@ struct Ui {
 impl Ui {
     fn font_px(&self) -> f32 {
         self.zoom as f32 * self.scale as f32
+    }
+
+    /// Largura (px) e início (px, desde a primeira) de cada página da aba
+    /// atual, para uma área de texto de `avail` px.
+    fn page_layout(&self, avail: i32) -> (Vec<i32>, Vec<i32>) {
+        let fp = self.font_px();
+        let gap = (fp * PAGE_GAP_EM).round() as i32;
+        let min = self.px(40.0);
+        let widths: Vec<i32> = self.tab().pages.iter().map(|p| ((p.em.unwrap_or(self.page_em) * fp).round() as i32).min(avail).max(min)).collect();
+        let mut lefts = Vec::with_capacity(widths.len());
+        let mut x = 0;
+        for w in &widths {
+            lefts.push(x);
+            x += w + gap;
+        }
+        (widths, lefts)
     }
 
     /// Fundo em uso (RRGGBBAA): o da roda enquanto ela escolhe o fundo.
@@ -2493,11 +2647,13 @@ impl Ui {
         let mtime = path.as_deref().and_then(|p| std::fs::metadata(p).ok()).and_then(|m| m.modified().ok());
         let fp = self.font_px();
         let bg = path.as_deref().map_or(store::DEFAULT_BG, |p| self.store.bg_of(p));
+        let ems = path.as_deref().map_or_else(Vec::new, |p| self.store.widths_of(p));
         let Ui { font_system, images, tabs, .. } = self;
         let tab = &mut tabs[i];
         tab.load(&text, font_system, images, fp);
         tab.disk_mtime = mtime;
         tab.bg = bg;
+        tab.set_ems(ems);
         tab.path = path;
         tab.status = match mtime {
             Some(t) => format!("salvo · {}", store::fmt_date(t)),
@@ -2819,26 +2975,28 @@ impl Ui {
         let ml = self.px(TEXT_MARGIN_X);
         let mt = self.px(TEXT_MARGIN_TOP);
         let font_px = self.font_px();
-        // Largura da página (ajustável arrastando a borda; ~70 caracteres por padrão).
-        let measure = (self.page_em * font_px).round() as i32;
-        let text_w = (editor.w - 2 * ml).min(measure).max(self.px(40.0)) as f32;
+        // Largura de cada página (a própria ou a padrão; ajustável arrastando a
+        // borda direita). `lefts[i]`: início da página i desde a primeira.
         let page_gap = (font_px * PAGE_GAP_EM).round() as i32;
-        let pitch = text_w as i32 + page_gap;
+        let (widths, lefts) = self.page_layout(editor.w - 2 * ml);
+        let cur_w = widths[self.tab().cur.min(widths.len() - 1)];
         let text_h = (editor.h - mt).max(self.px(20.0)) as f32;
         let line_height = body_lh(font_px) as i32;
         let (zoom, scale) = (self.zoom, self.scale);
         let focused = self.focused && self.cursor_visible && !self.list_open && self.draw_ed.is_none();
         let cursor_w = self.px(2.0).max(1);
         let ox_base = editor.x + ml;
+        let mut line_rows: Vec<(usize, i32, i32, i32)> = Vec::new();
+        let mut line_x = ox_base;
         let oy = editor.y + mt;
         // Rolagem horizontal entre páginas: limitada e seguindo a página atual.
         let hs = {
             let view = (editor.w - 2 * ml).max(1);
             let tab = &mut self.tabs[self.active];
-            let total = tab.pages.len() as i32 * pitch - page_gap;
+            let total = lefts.last().copied().unwrap_or(0) + widths.last().copied().unwrap_or(0);
             if std::mem::take(&mut tab.reveal) {
-                let l = tab.cur as i32 * pitch;
-                let r = l + text_w as i32;
+                let l = lefts[tab.cur.min(lefts.len() - 1)];
+                let r = l + cur_w;
                 if (l as f32) < tab.hscroll {
                     tab.hscroll = l as f32;
                 } else if r as f32 > tab.hscroll + view as f32 {
@@ -2848,10 +3006,10 @@ impl Ui {
             tab.hscroll = tab.hscroll.clamp(0.0, (total - view).max(0) as f32);
             tab.hscroll.round() as i32
         };
-        let ox = ox_base + self.tab().cur as i32 * pitch - hs;
+        let ox = ox_base + lefts[self.tab().cur.min(lefts.len() - 1)] - hs;
         let mut page_rects: Vec<(Rect, usize)> = Vec::new();
-        let mut page_grips: Vec<Rect> = Vec::new();
-        let grip_hot = self.page_drag.is_some() || self.page_hover;
+        let mut page_grips: Vec<(Rect, usize)> = Vec::new();
+        let grip_hot = self.page_drag.map(|d| d.2).or(self.page_hover);
         let mut checkboxes = Vec::new();
         let mut timers = Vec::new();
         let mut toggles = Vec::new();
@@ -2870,7 +3028,8 @@ impl Ui {
             let (cur_page, npages) = (note.cur, note.pages.len());
             let focused_any = focused;
             for pi in 0..npages {
-            let ox = ox_base + pi as i32 * pitch - hs;
+            let ox = ox_base + lefts[pi] - hs;
+            let text_w = widths[pi] as f32;
             if ox > editor.right() || ox + text_w as i32 + page_gap < editor.x {
                 continue;
             }
@@ -2884,7 +3043,7 @@ impl Ui {
                 tab.restyle(font_system, images, font_px);
             }
             // Tabelas e imagens podem passar da página só na última (até a margem).
-            let wide_w = if pi + 1 < npages { text_w } else { (editor.w - 2 * ml - pi as i32 * pitch).max(text_w as i32) as f32 };
+            let wide_w = if pi + 1 < npages { text_w } else { (editor.w - 2 * ml - lefts[pi]).max(text_w as i32) as f32 };
             if tab.editor_size != (text_w, text_h) || tab.wide_w != wide_w {
                 tab.editor_size = (text_w, text_h);
                 tab.wide_w = wide_w;
@@ -3168,6 +3327,24 @@ impl Ui {
                 }
             }
             // Só a página atual responde a cliques em caixas, imagens etc.
+            if is_cur {
+                // Linhas que a alça ⠿ pode arrastar (texto comum, toggles, listas…).
+                line_rows = tab.editor.with_buffer(|b| {
+                    let mut v: Vec<(usize, i32, i32, i32)> = Vec::new();
+                    for r in b.layout_runs() {
+                        if !tab.draggable(r.line_i) {
+                            continue;
+                        }
+                        let (top, bot) = (oy + r.line_top as i32, oy + (r.line_top + r.line_height) as i32);
+                        match v.last_mut() {
+                            Some(last) if last.0 == r.line_i => last.2 = bot,
+                            _ => v.push((r.line_i, top, bot, r.line_height as i32)),
+                        }
+                    }
+                    v
+                });
+                line_x = ox;
+            }
             if !is_cur {
                 checkboxes.truncate(marks.0);
                 timers.truncate(marks.7);
@@ -3180,15 +3357,15 @@ impl Ui {
             }
             canvas.set_clip(editor);
             page_rects.push((Rect::new(ox, editor.y, text_w as i32, editor.h), pi));
-            // Borda direita da página: alça para alargar/estreitar todas as páginas.
+            // Borda direita da página: alça para alargar/estreitar esta página.
             let gx = ox + text_w as i32 + page_gap / 2;
             if npages > 1 && pi + 1 < npages {
                 canvas.rect(gx, oy, 1, editor.bottom() - oy - mt, LINE);
             }
-            if grip_hot {
+            if grip_hot == Some(pi) {
                 canvas.rect(gx - 1, oy, 3, editor.bottom() - oy - mt, DIM);
             }
-            page_grips.push(Rect::new(gx - COL_GRIP, oy, 2 * COL_GRIP + 1, editor.bottom() - oy));
+            page_grips.push((Rect::new(gx - COL_GRIP, oy, 2 * COL_GRIP + 1, editor.bottom() - oy), pi));
             canvas.reset_clip();
             }
             prof_add(prof, P_DECOS, pt);
@@ -3205,14 +3382,14 @@ impl Ui {
         let page_add = {
             // "+" depois da última página; se ela passa da janela, preso à borda visível.
             let b = (font_px * 1.5).round() as i32;
-            let last_right = ox_base + self.tab().pages.len() as i32 * pitch - page_gap - hs;
+            let last_right = ox_base + lefts.last().copied().unwrap_or(0) + widths.last().copied().unwrap_or(0) - hs;
             let bx = (last_right + page_gap).min(editor.right() - ml / 2 - b);
             Rect::new(bx, oy, b, b)
         };
         if page_add.w > 0 && page_add.x < editor.right() {
             let hot = page_add.contains(self.hover.0, self.hover.1);
             canvas.set_clip(editor);
-            let last_right = ox_base + self.tab().pages.len() as i32 * pitch - page_gap - hs;
+            let last_right = ox_base + lefts.last().copied().unwrap_or(0) + widths.last().copied().unwrap_or(0) - hs;
             if page_add.x < last_right + page_gap {
                 // Preso à borda, por cima de uma página: botão com fundo e contorno.
                 let m = self.px(3.0);
@@ -3228,6 +3405,32 @@ impl Ui {
             canvas.rect(cx - t / 2, cy - d, t, 2 * d + 1, c);
             canvas.reset_clip();
         }
+
+        // ---- alça ⠿ da linha sob o mouse e indicador de onde ela cai ----
+        let mut line_grip = None;
+        canvas.set_clip(editor);
+        let gsz = (font_px * 1.1).round() as i32;
+        let grip_line = self.line_drag.as_ref().map(|d| d.a).or(self.line_hover);
+        if let Some(&(l, top, _, rh)) = grip_line.and_then(|l| line_rows.iter().find(|r| r.0 == l)) {
+            let r = Rect::new(line_x - gsz - self.px(SP1), top + (rh - gsz) / 2, gsz, gsz);
+            let hot = r.contains(self.hover.0, self.hover.1) || self.line_drag.is_some();
+            if hot {
+                canvas.rounded_rect(r.x, r.y, r.w, r.h, self.px(RADIUS_SM), HOVER);
+            }
+            // Seis pontinhos (2 × 3).
+            let d = self.px(2.0).max(2);
+            let c = if hot { WHITE } else { DIM };
+            for (i, j) in [(0, 0), (1, 0), (0, 1), (1, 1), (0, 2), (1, 2)] {
+                let x = r.x + r.w / 2 - d - d / 2 + i * d * 2;
+                let y = r.y + r.h / 2 - d / 2 - d * 2 + j * d * 2;
+                canvas.rect(x, y, d, d, c);
+            }
+            line_grip = Some((r, l));
+        }
+        if let Some((x, y, w)) = self.line_drag.as_ref().and_then(|d| d.bar) {
+            canvas.rect(x, y - 1, w, self.px(2.0).max(2), rgb(0x4d, 0xab, 0xf7));
+        }
+        canvas.reset_clip();
 
         // ---- rodapé ----
         let fy = h - footer_h;
@@ -3284,6 +3487,8 @@ impl Ui {
             draws: draw_hits,
             draw_btns,
             draw_panels,
+            line_rows,
+            line_grip,
         };
     }
 
@@ -3394,10 +3599,12 @@ impl Ui {
             let mut texts = Vec::new();
             draw::render(&doc, canvas, rect.x as f32, rect.y as f32, k, &mut texts, None);
             let mut caret = None;
+            let (cpos, tsel) = self.draw_ed.as_ref().map_or((0, None), |d| (d.ed.caret, d.ed.text_sel()));
             for t in &texts {
-                let end = self.draw_text(canvas, t);
-                if Some(t.id) == typing {
-                    caret = Some(end);
+                let mark = (Some(t.id) == typing).then_some((cpos, tsel));
+                let at = self.draw_text(canvas, t, mark);
+                if mark.is_some() {
+                    caret = Some(at);
                 }
             }
             if editing {
@@ -3427,9 +3634,10 @@ impl Ui {
         (hits, btns, panels)
     }
 
-    /// Texto de um desenho. Devolve onde fica o fim (x, topo, altura da linha),
-    /// para o cursor de digitação.
-    fn draw_text(&mut self, canvas: &mut Canvas, t: &draw::TextItem) -> (i32, i32, i32) {
+    /// Texto de um desenho. Com `mark` (cursor e seleção, em bytes, do texto
+    /// em digitação) pinta a seleção por baixo e devolve onde fica o cursor
+    /// (x, topo, altura da linha); sem ele, onde fica o fim do texto.
+    fn draw_text(&mut self, canvas: &mut Canvas, t: &draw::TextItem, mark: Option<(usize, Option<(usize, usize)>)>) -> (i32, i32, i32) {
         let lh = (t.size * 1.25).round();
         // Moldar é o caro: os textos ficam num cache (redesenhar a nota com um
         // desenho na tela não molda tudo de novo a cada tecla).
@@ -3460,10 +3668,37 @@ impl Ui {
         let w = *w;
         let nlines = b.layout_runs().count().max(1) as f32;
         let (x, y) = if t.center { (t.x - w / 2.0, t.y - nlines * lh / 2.0) } else { (t.x, t.y) };
-        let end = b.layout_runs().last().map(|r| {
+        let mut end = b.layout_runs().last().map(|r| {
             let rx = if t.center { (w - r.line_w) / 2.0 } else { 0.0 };
             ((x + rx + r.line_w) as i32, (y + r.line_top) as i32, lh as i32)
         });
+        if let Some((caret, sel)) = mark {
+            // Byte → (linha, índice na linha): uma linha de layout por `\n`.
+            let pos = |i: usize| {
+                let i = i.min(t.text.len());
+                let line = t.text[..i].matches('\n').count();
+                let start = t.text[..i].rfind('\n').map_or(0, |p| p + 1);
+                Cursor::new(line, i - start)
+            };
+            let x_at = |r: &cosmic_text::LayoutRun, c: Cursor| -> f32 {
+                if c.index == 0 { 0.0 } else { r.highlight(Cursor::new(c.line, 0), c).last().map_or(0.0, |(hx, hw)| hx + hw) }
+            };
+            let c = pos(caret);
+            for r in b.layout_runs() {
+                let rx = if t.center { (w - r.line_w) / 2.0 } else { 0.0 };
+                if let Some((sa, sb)) = sel {
+                    let (a, z) = (pos(sa), pos(sb));
+                    if r.line_i >= a.line && r.line_i <= z.line {
+                        let x0 = if r.line_i == a.line { x_at(&r, a) } else { 0.0 };
+                        let x1 = if r.line_i == z.line { x_at(&r, z) } else { r.line_w + lh * 0.25 };
+                        canvas.rect((x + rx + x0) as i32, (y + r.line_top) as i32, (x1 - x0).max(1.0) as i32, lh as i32, SELECTION);
+                    }
+                }
+                if r.line_i == c.line {
+                    end = Some(((x + rx + x_at(&r, c)) as i32, (y + r.line_top) as i32, lh as i32));
+                }
+            }
+        }
         let Ui { font_system, swash, draw_texts, .. } = self;
         let mut r = FastRenderer { canvas, fs: font_system, cache: swash, ox: x.round() as i32, oy: y.round() as i32 };
         render_buffer(&draw_texts[idx].1, &mut r, WHITE);
@@ -4075,13 +4310,14 @@ impl Ui {
         let bars = if bg_mode { 2 } else { 1 };
         let pw = pad * (3 + bars) + radius * 2 + bar_w * bars + info_w;
         let hints: &[&str] = if bg_mode {
-            &["Fundo da nota", "roda e barras: prévia", "clique ou Enter: aplicar", "#: digitar hex (rrggbbaa)", "T: transparente · 0: preto", "Esc: cancelar"]
+            &["Fundo da nota", "clique e arraste: ajusta", "#: digitar hex (rrggbbaa)", "T: transparente · 0: preto"]
         } else {
-            &["mova o mouse: prévia", "clique ou Enter: aplicar", "#: digitar hex", "0: remover cor", "Esc: cancelar"]
+            &["clique e arraste: ajusta", "#: digitar hex", "0: remover cor"]
         };
         let sw = self.px(48.0);
         let line_h = self.px(18.0);
-        let ph = pad * 2 + (radius * 2).max(sw + self.px(SP3) + hints.len() as i32 * line_h);
+        let btn_h = self.px(28.0);
+        let ph = pad * 2 + (radius * 2).max(sw + self.px(SP3) + hints.len() as i32 * line_h + self.px(SP3) + btn_h);
         let panel = Rect::new((canvas.w - pw) / 2, footer_y - ph - self.px(SP3), pw, ph);
         for i in 1..=4 {
             let o = self.px(2.0) * i;
@@ -4104,7 +4340,9 @@ impl Ui {
                     continue;
                 }
                 let hue = dy.atan2(dx).to_degrees().rem_euclid(360.0);
-                let (r, g, b) = hsv_to_rgb(hue, (d / rf).min(1.0), v);
+                // Roda sempre visível (com brilho zero ela seria toda preta);
+                // o brilho de verdade está na barra e na amostra.
+                let (r, g, b) = hsv_to_rgb(hue, (d / rf).min(1.0), v.max(0.6));
                 canvas.rect(x, y, 1, 1, rgba(r, g, b, (cov * 255.0) as u8));
             }
         }
@@ -4182,12 +4420,26 @@ impl Ui {
             let (c, wgt) = if bg_mode && i == 0 { (WHITE, Weight::SEMIBOLD) } else { (DIM, Weight::NORMAL) };
             self.label(canvas, t, ix, hy + i as i32 * line_h, UI_FONT_SM, wgt, c, 0, Some(info_w as f32));
         }
+        // OK (Enter ou clicar fora também aplicam) e Cancelar (ou Esc).
+        let by = panel.bottom() - pad - btn_h;
+        let ok_w = self.text_w_cached("OK", UI_FONT_SM) + self.px(SP6);
+        let cancel_w = self.text_w_cached("Cancelar", UI_FONT_SM) + self.px(SP4);
+        let ok_btn = Rect::new(ix, by, ok_w, btn_h);
+        let cancel_btn = Rect::new(ok_btn.right() + self.px(SP2), by, cancel_w, btn_h);
+        let hov = self.hover;
+        let hot = |r: Rect| r.contains(hov.0, hov.1);
+        canvas.rounded_rect(ok_btn.x, ok_btn.y, ok_btn.w, ok_btn.h, self.px(RADIUS_SM), if hot(ok_btn) { white(0xe6) } else { WHITE });
+        self.label(canvas, "OK", ok_btn.x + ok_btn.w / 2, ok_btn.y + ok_btn.h / 2, UI_FONT_SM, Weight::SEMIBOLD, BLACK, 1, None);
+        canvas.rounded_rect(cancel_btn.x, cancel_btn.y, cancel_btn.w, cancel_btn.h, self.px(RADIUS_SM), if hot(cancel_btn) { white(0x30) } else { white(0x1c) });
+        self.label(canvas, "Cancelar", cancel_btn.x + cancel_btn.w / 2, cancel_btn.y + cancel_btn.h / 2, UI_FONT_SM, Weight::SEMIBOLD, WHITE, 1, None);
         if let Some(pk) = self.picker.as_mut() {
             pk.panel = panel;
             pk.center = (cx, cy);
             pk.radius = radius;
             pk.bar = bar;
             pk.alpha_bar = alpha_bar;
+            pk.ok_btn = ok_btn;
+            pk.cancel_btn = cancel_btn;
         }
     }
 
@@ -4602,12 +4854,15 @@ fn main() {
         page_em: state.page_em.clamp(PAGE_MIN_EM, PAGE_MAX_EM),
         ctx: None,
         page_drag: None,
-        page_hover: false,
+        page_hover: None,
+        line_hover: None,
+        line_drag: None,
         traced: false,
         prof: Prof::new(),
         labels: Vec::new(),
         mem_tab: usize::MAX,
         draw_ed: None,
+        draw_last: None,
         draw_texts: Vec::new(),
         glyphs: None,
         images: ImageCache::new(store.base_dir.clone()),
@@ -4819,6 +5074,8 @@ impl App {
                     self.on_pointer_motion();
                 }
             }
+            // `paste texto`: como colar do clipboard (`\n` vira quebra de linha).
+            "paste" => self.paste_done(arg.replace("\\n", "\n").into_bytes(), PasteKind::Text),
             "press" => self.on_pointer_press(btn(arg.trim()), self.last_serial),
             "release" => self.on_pointer_release(btn(arg.trim())),
             "scroll" => self.on_scroll(arg.trim().parse().unwrap_or(0.0)),
@@ -5110,7 +5367,7 @@ impl App {
             cur.line + 1
         };
         self.draw_enter(start);
-        if let Some(d) = self.ui.draw_ed.as_mut() {
+        if let Some(d) = self.ui.draw_ed.as_mut().filter(|_| self.ui.draw_last.is_none()) {
             d.ed.tool = draw::Tool::Rect;
         }
         self.request_redraw();
@@ -5120,7 +5377,11 @@ impl App {
     fn draw_enter(&mut self, start: usize) {
         let (ti, pi) = (self.ui.active, self.ui.tab().cur);
         let Some(doc) = self.ui.tab().draws.iter().find(|d| d.start == start).map(|d| d.doc.clone()) else { return };
-        self.ui.draw_ed = Some(DrawEdit { tab: ti, page: pi, ed: draw::Editor::new(start, doc) });
+        let mut ed = draw::Editor::new(start, doc);
+        if let Some((tool, style, lock)) = self.ui.draw_last {
+            (ed.tool, ed.style, ed.lock) = (tool, style, lock);
+        }
+        self.ui.draw_ed = Some(DrawEdit { tab: ti, page: pi, ed });
         self.ui.slash = None;
         self.request_redraw();
     }
@@ -5129,6 +5390,7 @@ impl App {
     fn draw_exit(&mut self) {
         let Some(mut d) = self.ui.draw_ed.take() else { return };
         let (ti, pi) = (d.tab, d.page);
+        self.ui.draw_last = Some((d.ed.tool, d.ed.style, d.ed.lock));
         let out = d.ed.finish_typing();
         if out.commit && ti == self.ui.active && pi == self.ui.tab().cur {
             self.ui.draw_ed = Some(d);
@@ -5366,10 +5628,20 @@ impl App {
         let Some(d) = self.ui.draw_ed.as_mut() else { return false };
         let ed = &mut d.ed;
         if typing {
+            use draw::CaretMove as C;
+            let word = m.ctrl;
             let out = match sym {
                 Keysym::Escape => ed.finish_typing(),
                 Keysym::Return | Keysym::KP_Enter => ed.type_str("\n"),
                 Keysym::BackSpace => ed.backspace(),
+                Keysym::Delete | Keysym::KP_Delete => ed.delete_forward(),
+                Keysym::Left => ed.move_caret(if word { C::WordLeft } else { C::Left }, m.shift),
+                Keysym::Right => ed.move_caret(if word { C::WordRight } else { C::Right }, m.shift),
+                Keysym::Up => ed.move_caret(C::Up, m.shift),
+                Keysym::Down => ed.move_caret(C::Down, m.shift),
+                Keysym::Home => ed.move_caret(C::Home, m.shift),
+                Keysym::End => ed.move_caret(C::End, m.shift),
+                _ if m.ctrl && ch == Some('a') => ed.select_all_text(),
                 _ => match ev.utf8.as_ref().filter(|t| !t.is_empty() && !t.chars().any(char::is_control)) {
                     Some(t) if !m.ctrl && !m.alt => ed.type_str(&t.clone()),
                     _ => draw::Out::default(),
@@ -5397,7 +5669,7 @@ impl App {
                 // Enter numa forma/seta selecionada: edita o rótulo.
                 match ed.sel[..] {
                     [id] if ed.doc.get(id).is_some_and(|e| e.kind != draw::Kind::Free) => {
-                        ed.typing = Some(id);
+                        ed.begin_typing(id);
                         draw::Out { redraw: true, commit: false }
                     }
                     _ => draw::Out::default(),
@@ -6375,12 +6647,16 @@ impl App {
         }
         self.flush();
         let bg = self.ui.tab().bg;
+        let ems: Vec<Option<f32>> = self.ui.tab().pages.iter().map(|p| p.em).collect();
         let i = self.ui.new_tab();
         self.ui.active = i;
         let fp = self.ui.font_px();
         let Ui { font_system, images, tabs, .. } = &mut self.ui;
         tabs[i].bg = bg;
         tabs[i].load(&text, font_system, images, fp);
+        for (pg, e) in tabs[i].pages.iter_mut().zip(ems) {
+            pg.em = e;
+        }
         tabs[i].saved_text.clear();
         tabs[i].status = "cópia (não salva)".to_string();
         tabs[i].on_text_changed();
@@ -6529,6 +6805,26 @@ impl App {
                     tab.editor.insert_string(&format!("\n{prefix}"), None);
                 }
                 let change = tab.editor.finish_change();
+                self.after_change(change, true);
+                return;
+            }
+        }
+        // Enter numa linha vazia no fim do conteúdo de um toggle: sai dele
+        // (a linha volta ao recuo do cabeçalho). Linha vazia no meio continua dentro.
+        if !indent.is_empty() && line.trim().is_empty() && !matches!(block, Some(Block::Code)) {
+            let tab = self.ui.tab();
+            if let Some(h) = tab.toggle_parent(cur.line).filter(|&h| tab.toggle_end(h) == cur.line) {
+                let head = tab.line_text(h);
+                let hind = head.len() - head.trim_start_matches([' ', '\t']).len();
+                let (_, tab) = self.ui.ed();
+                tab.editor.set_selection(Selection::None);
+                tab.editor.start_change();
+                tab.editor.delete_range(Cursor::new(cur.line, 0), Cursor::new(cur.line, line.len()));
+                if hind > 0 {
+                    tab.editor.insert_at(Cursor::new(cur.line, 0), &" ".repeat(hind), None);
+                }
+                let change = tab.editor.finish_change();
+                tab.editor.set_cursor(Cursor::new(cur.line, hind));
                 self.after_change(change, true);
                 return;
             }
@@ -7393,6 +7689,14 @@ impl App {
         self.switch_page(to);
     }
 
+    /// Grava a largura das páginas da nota atual (nota sem arquivo: grava
+    /// junto na primeira vez que for salva).
+    fn save_page_widths(&mut self) {
+        let Ui { tabs, active, store, .. } = &mut self.ui;
+        tabs[*active].save_ems(store);
+        self.request_redraw();
+    }
+
     /// Mudou o número de páginas: a nota precisa ser salva.
     fn page_changed(&mut self) {
         self.ui.tab_mut().on_text_changed();
@@ -7548,10 +7852,198 @@ impl App {
         }
     }
 
+    // ---------- arrastar linhas pela alça ⠿ ----------
+
+    fn line_drag_start(&mut self, line: usize) {
+        let tab = self.ui.tab();
+        // A linha leva junto o que está recuado sob ela (conteúdo de toggle, sub-itens).
+        let b = tab.toggle_end(line);
+        self.ui.line_drag = Some(LineDrag { a: line, b, target: None, bar: None });
+        self.set_cursor_icon(CursorIcon::Grabbing);
+        self.request_redraw();
+    }
+
+    /// Onde as linhas cairiam com o mouse em (px, py): (lacuna, recuo, barra).
+    fn line_drop_target(&self, px: i32, py: i32) -> Option<(usize, usize, (i32, i32, i32))> {
+        let d = self.ui.line_drag.as_ref()?;
+        let (a, b) = (d.a, d.b);
+        let tab = self.ui.tab();
+        let rows = &self.ui.hits.line_rows;
+        let n = tab.editor.with_buffer(|bf| bf.lines.len());
+        let ws = |t: &str| t.len() - t.trim_start_matches([' ', '\t']).len();
+        // Lacuna sob o mouse: antes da linha cuja metade de cima ele está, senão depois.
+        let (gap, y) = {
+            let mut pick = None;
+            for &(l, top, bot, _) in rows {
+                if py < (top + bot) / 2 {
+                    pick = Some((l, top));
+                    break;
+                }
+                // Toggle fechado: depois dele = depois do conteúdo escondido.
+                let end = if matches!(tab.lines.get(l).map(|i| i.block), Some(Block::Toggle(false))) { tab.toggle_end(l) } else { l };
+                pick = Some((end + 1, bot));
+            }
+            pick?
+        };
+        // Dentro das próprias linhas não dá; no mesmo lugar, só mudando o recuo.
+        if (gap > a && gap <= b) || gap > n || (gap > 0 && tab.structural(gap) && tab.structural(gap - 1)) {
+            return None;
+        }
+        let nonblank = |i: usize| !tab.line_text(i).trim().is_empty();
+        let above = (0..gap).rev().find(|&k| (k < a || k > b) && nonblank(k));
+        let below = (gap..n).find(|&k| (k < a || k > b) && nonblank(k));
+        let (ox, _) = self.ui.hits.text_origin;
+        let orig = ws(&tab.line_text(a));
+        let moved_in_toggle = tab.toggle_parent(a).is_some();
+        let indent = match above {
+            // Logo abaixo do título de um toggle aberto: primeiro item dele.
+            Some(h) if matches!(tab.lines.get(h).map(|i| i.block), Some(Block::Toggle(true))) => ws(&tab.line_text(h)) + 2,
+            Some(k) => match tab.toggle_parent(k) {
+                Some(h) => {
+                    let inside = ws(&tab.line_text(h)) + 2;
+                    // No meio do conteúdo: dentro. No fim: dentro se o mouse
+                    // estiver sobre o texto, fora (no nível do título) se na margem.
+                    if below.is_some_and(|j| tab.toggle_parent(j) == Some(h)) || px >= ox {
+                        inside
+                    } else {
+                        ws(&tab.line_text(h))
+                    }
+                }
+                None if moved_in_toggle => 0,
+                None => orig,
+            },
+            None if moved_in_toggle => 0,
+            None => orig,
+        };
+        if (gap == a || gap == b + 1) && indent == orig {
+            return None;
+        }
+        // Barra: na altura da lacuna, começando no recuo em que as linhas caem.
+        let fp = self.ui.font_px();
+        let x = ox + (indent as f32 * fp * 0.28).round() as i32;
+        let w = (tab.editor_size.0 as i32 - (x - ox)).max(self.ui.px(40.0));
+        Some((gap, indent, (x, y, w)))
+    }
+
+    fn line_drag_motion(&mut self, px: i32, py: i32) {
+        let t = self.line_drop_target(px, py);
+        if let Some(d) = self.ui.line_drag.as_mut() {
+            let target = t.map(|(g, i, _)| (g, i));
+            let bar = t.map(|(.., b)| b);
+            if d.target != target || d.bar != bar {
+                d.target = target;
+                d.bar = bar;
+                self.request_redraw();
+            }
+        }
+        self.set_cursor_icon(CursorIcon::Grabbing);
+    }
+
+    /// Solta: move as linhas `a..=b` para antes da lacuna, com o novo recuo.
+    fn line_drag_drop(&mut self) {
+        let Some(d) = self.ui.line_drag.take() else { return };
+        self.request_redraw();
+        let Some((gap, indent)) = d.target else { return };
+        let (a, b) = (d.a, d.b);
+        let tab = self.ui.tab();
+        let n = tab.editor.with_buffer(|bf| bf.lines.len());
+        let ws = |t: &str| t.len() - t.trim_start_matches([' ', '\t']).len();
+        let texts: Vec<String> = (a..=b).map(|i| tab.line_text(i)).collect();
+        let orig = ws(&texts[0]);
+        let moved: Vec<String> = texts
+            .iter()
+            .map(|t| {
+                if t.trim().is_empty() {
+                    String::new()
+                } else if indent >= orig {
+                    format!("{}{t}", " ".repeat(indent - orig))
+                } else {
+                    t[ws(t).min(orig - indent)..].to_string()
+                }
+            })
+            .collect();
+        let block = moved.join("\n");
+        let len = |i: usize| tab.line_text(i).len();
+        let (prev_end, last_len) = (if a > 0 { len(a - 1) } else { 0 }, len(b));
+        let gap_prev_len = if gap > 0 { len(gap - 1) } else { 0 };
+        let (_, tab) = self.ui.ed();
+        tab.editor.set_selection(Selection::None);
+        tab.editor.start_change();
+        let insert = |ed: &mut Editor<'static>| {
+            if gap < n {
+                ed.insert_at(Cursor::new(gap, 0), &format!("{block}\n"), None);
+            } else {
+                ed.insert_at(Cursor::new(n - 1, gap_prev_len), &format!("\n{block}"), None);
+            }
+        };
+        let delete = |ed: &mut Editor<'static>| {
+            if b + 1 < n {
+                ed.delete_range(Cursor::new(a, 0), Cursor::new(b + 1, 0));
+            } else {
+                ed.delete_range(Cursor::new(a - 1, prev_end), Cursor::new(b, last_len));
+            }
+        };
+        // A edição de baixo primeiro: a de cima não muda de lugar.
+        if gap > b {
+            insert(&mut tab.editor);
+            delete(&mut tab.editor);
+        } else {
+            delete(&mut tab.editor);
+            insert(&mut tab.editor);
+        }
+        let change = tab.editor.finish_change();
+        let at = if gap > b { gap - (b - a + 1) } else { gap };
+        tab.editor.set_cursor(Cursor::new(at, moved[0].len()));
+        self.after_change(change, true);
+    }
+
+    /// Colar dentro de um toggle: as linhas seguintes à primeira recebem o
+    /// recuo do conteúdo, para tudo (inclusive o que vem depois de linhas em
+    /// branco) continuar dentro dele.
+    fn indent_paste_for_toggle(&self, text: &str) -> String {
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        if !text.contains('\n') {
+            return text;
+        }
+        let tab = self.ui.tab();
+        let cur = tab.editor.cursor();
+        let line = tab.line_text(cur.line);
+        let ws = |t: &str| t.len() - t.trim_start_matches([' ', '\t']).len();
+        let header = matches!(tab.lines.get(cur.line).map(|l| l.block), Some(Block::Toggle(true))) && cur.index == line.len();
+        let indent = if header {
+            format!("{}  ", &line[..ws(&line)])
+        } else if tab.toggle_parent(cur.line).is_some() {
+            line[..ws(&line)].to_string()
+        } else {
+            return text;
+        };
+        let parts: Vec<&str> = text.split('\n').collect();
+        // Recuo que o próprio trecho copiado já traz: sai antes do novo.
+        let first = parts[0];
+        let rest_min = parts[1..].iter().filter(|l| !l.trim().is_empty()).map(|l| ws(l)).min().unwrap_or(0);
+        let structured = first.trim_start().starts_with(md::TOGGLE_OPEN) || first.trim_start().starts_with(md::TOGGLE_CLOSED) || md::list_continuation(first.trim_start()).is_some();
+        let base = if ws(first) > 0 { ws(first) } else if structured { 0 } else { rest_min };
+        let mut out = String::with_capacity(text.len() + parts.len() * indent.len());
+        // Já há recuo antes do cursor: o recuo da primeira linha copiada sai.
+        out.push_str(if cur.index >= ws(&line) { first.trim_start_matches([' ', '\t']) } else { first });
+        let n = parts.len();
+        for (k, l) in parts[1..].iter().enumerate() {
+            out.push('\n');
+            let last = k + 2 == n;
+            if l.trim().is_empty() && !last {
+                continue;
+            }
+            out.push_str(&indent);
+            out.push_str(&l[ws(l).min(base)..]);
+        }
+        out
+    }
+
     fn paste_done(&mut self, bytes: Vec<u8>, kind: PasteKind) {
         match kind {
             PasteKind::Text => {
                 let text = String::from_utf8_lossy(&bytes).into_owned();
+                let text = self.indent_paste_for_toggle(&text);
                 self.insert_text(&text);
             }
             PasteKind::Image => {
@@ -8283,35 +8775,60 @@ impl App {
         v
     }
 
-    /// Devolve true se o ponteiro está na roda ou na barra (e atualiza a cor).
-    fn picker_track(&mut self, px: i32, py: i32) -> bool {
-        let Some(pk) = self.ui.picker.as_mut() else { return false };
+    /// Qual controle da roda está em (px, py), se algum.
+    fn picker_part_at(&self, px: i32, py: i32) -> Option<PickPart> {
+        let pk = self.ui.picker.as_ref()?;
         let (cx, cy) = pk.center;
-        let dx = (px - cx) as f32;
-        let dy = (py - cy) as f32;
-        let d = (dx * dx + dy * dy).sqrt();
-        if d <= pk.radius as f32 + 2.0 {
-            pk.h = dy.atan2(dx).to_degrees().rem_euclid(360.0);
-            pk.s = (d / pk.radius as f32).min(1.0);
-            pk.typed = None;
-            self.update_preview();
-            return true;
-        }
+        let d = ((px - cx) as f32).hypot((py - cy) as f32);
         let bar = pk.bar;
-        if Rect::new(bar.x - 4, bar.y, bar.w + 8, bar.h).contains(px, py) {
-            pk.v = (1.0 - (py - bar.y) as f32 / bar.h as f32).clamp(0.0, 1.0);
-            pk.typed = None;
-            self.update_preview();
-            return true;
-        }
         let ab = pk.alpha_bar;
-        if ab.w > 0 && Rect::new(ab.x - 4, ab.y - 4, ab.w + 8, ab.h + 8).contains(px, py) {
-            pk.a = (1.0 - (py - ab.y) as f32 / ab.h as f32).clamp(0.0, 1.0);
-            pk.typed = None;
-            self.update_preview();
-            return true;
+        if d <= pk.radius as f32 + 2.0 {
+            Some(PickPart::Wheel)
+        } else if Rect::new(bar.x - 4, bar.y - 4, bar.w + 8, bar.h + 8).contains(px, py) {
+            Some(PickPart::Bright)
+        } else if ab.w > 0 && Rect::new(ab.x - 4, ab.y - 4, ab.w + 8, ab.h + 8).contains(px, py) {
+            Some(PickPart::Alpha)
+        } else {
+            None
         }
-        false
+    }
+
+    /// Ajusta o controle `part` pela posição do mouse (fora dele, o valor
+    /// fica no limite: dá para arrastar além da borda).
+    fn picker_set(&mut self, part: PickPart, px: i32, py: i32) {
+        let Some(pk) = self.ui.picker.as_mut() else { return };
+        match part {
+            PickPart::Wheel => {
+                let (cx, cy) = pk.center;
+                let (dx, dy) = ((px - cx) as f32, (py - cy) as f32);
+                pk.h = dy.atan2(dx).to_degrees().rem_euclid(360.0);
+                pk.s = (dx.hypot(dy) / pk.radius as f32).min(1.0);
+            }
+            PickPart::Bright => pk.v = (1.0 - (py - pk.bar.y) as f32 / pk.bar.h as f32).clamp(0.0, 1.0),
+            PickPart::Alpha => pk.a = (1.0 - (py - pk.alpha_bar.y) as f32 / pk.alpha_bar.h as f32).clamp(0.0, 1.0),
+        }
+        pk.typed = None;
+        self.update_preview();
+        self.request_redraw();
+    }
+
+    /// Clique com a roda aberta: OK aplica, Cancelar desfaz, roda e barras
+    /// começam um arraste, fora do painel aplica.
+    fn picker_press(&mut self, px: i32, py: i32) {
+        let Some(pk) = self.ui.picker.as_ref() else { return };
+        let (ok, cancel, panel) = (pk.ok_btn, pk.cancel_btn, pk.panel);
+        if ok.contains(px, py) {
+            self.apply_picker();
+        } else if cancel.contains(px, py) {
+            self.close_picker();
+        } else if let Some(part) = self.picker_part_at(px, py) {
+            if let Some(pk) = self.ui.picker.as_mut() {
+                pk.drag = Some(part);
+            }
+            self.picker_set(part, px, py);
+        } else if !panel.contains(px, py) {
+            self.apply_picker();
+        }
     }
 
     fn on_pointer_motion(&mut self) {
@@ -8325,10 +8842,22 @@ impl App {
             self.request_redraw();
             return;
         }
-        if self.ui.picker.is_some() {
+        if let Some(pk) = self.ui.picker.as_ref() {
             self.ui.hover = (px, py);
-            self.set_cursor_icon(CursorIcon::Default);
-            self.picker_track(px, py);
+            let drag = pk.drag;
+            let hot = if pk.ok_btn.contains(px, py) { 1 } else if pk.cancel_btn.contains(px, py) { 2 } else { 0 };
+            match drag {
+                Some(part) => self.picker_set(part, px, py),
+                None => {
+                    let icon = if hot > 0 { CursorIcon::Pointer } else if self.picker_part_at(px, py).is_some() { CursorIcon::Crosshair } else { CursorIcon::Default };
+                    self.set_cursor_icon(icon);
+                    // Passar o mouse não muda a cor; só o realce dos botões.
+                    if let Some(pk) = self.ui.picker.as_mut().filter(|pk| pk.hot != hot) {
+                        pk.hot = hot;
+                        self.request_redraw();
+                    }
+                }
+            }
             return;
         }
         if let Some(c) = self.ui.ctx.as_mut() {
@@ -8360,22 +8889,47 @@ impl App {
             self.col_drag_motion(px);
             return;
         }
-        if let Some((x0, w0)) = self.ui.page_drag {
+        if let Some((x0, w0, pi)) = self.ui.page_drag {
             self.ui.hover = (px, py);
             let fp = self.ui.font_px();
             let em = ((w0 + (px - x0) as f32) / fp).clamp(PAGE_MIN_EM, PAGE_MAX_EM);
-            if (em - self.ui.page_em).abs() > 0.01 {
-                self.ui.page_em = em;
-                self.request_redraw();
+            if let Some(pg) = self.ui.tab_mut().pages.get_mut(pi) {
+                if pg.em.is_none_or(|e| (e - em).abs() > 0.01) {
+                    pg.em = Some(em);
+                    self.request_redraw();
+                }
             }
             return;
         }
-        let grip = !self.ui.list_open && !self.pointer_down && self.ui.hits.page_grips.iter().any(|r| r.contains(px, py));
+        if self.ui.line_drag.is_some() {
+            self.ui.hover = (px, py);
+            self.line_drag_motion(px, py);
+            return;
+        }
+        // Linha sob o mouse: mostra a alça ⠿ (de uma margem à outra da página).
+        let line_hover = if self.ui.list_open || self.pointer_down || self.ui.draw_ed.is_some() {
+            None
+        } else {
+            let (ox, _) = self.ui.hits.text_origin;
+            let tw = self.ui.tab().editor_size.0 as i32;
+            let gx = self.ui.hits.line_grip.map_or(ox, |(r, _)| r.x);
+            (px >= gx.min(ox - self.ui.px(SP8)) && px < ox + tw).then(|| self.ui.hits.line_rows.iter().find(|r| py >= r.1 && py < r.2).map(|r| r.0)).flatten()
+        };
+        if line_hover != self.ui.line_hover {
+            self.ui.line_hover = line_hover;
+            self.request_redraw();
+        }
+        if self.ui.hits.line_grip.is_some_and(|(r, l)| Some(l) == line_hover && r.contains(px, py)) {
+            self.ui.hover = (px, py);
+            self.set_cursor_icon(CursorIcon::Grab);
+            return;
+        }
+        let grip = if self.ui.list_open || self.pointer_down { None } else { self.ui.hits.page_grips.iter().find(|(r, _)| r.contains(px, py)).map(|&(_, i)| i) };
         if grip != self.ui.page_hover {
             self.ui.page_hover = grip;
             self.request_redraw();
         }
-        if grip {
+        if grip.is_some() {
             self.ui.hover = (px, py);
             self.set_cursor_icon(CursorIcon::EwResize);
             return;
@@ -8513,12 +9067,9 @@ impl App {
         if self.draw_press(px, py, button) {
             return;
         }
-        if let Some(pk) = &self.ui.picker {
-            let inside = pk.panel.contains(px, py);
-            if self.picker_track(px, py) {
-                self.apply_picker();
-            } else if !inside {
-                self.close_picker();
+        if self.ui.picker.is_some() {
+            if button == BTN_LEFT {
+                self.picker_press(px, py);
             }
             return;
         }
@@ -8645,23 +9196,30 @@ impl App {
                 self.set_cursor_icon(CursorIcon::Grab);
                 return;
             }
+            if let Some((_, l)) = self.ui.hits.line_grip.filter(|(r, _)| r.contains(px, py)) {
+                self.line_drag_start(l);
+                return;
+            }
             if self.ui.hits.page_add.contains(px, py) {
                 self.new_page(true);
                 return;
             }
-            if self.ui.hits.page_grips.iter().any(|r| r.contains(px, py)) {
+            if let Some(&(_, pi)) = self.ui.hits.page_grips.iter().find(|(r, _)| r.contains(px, py)) {
                 let now = Instant::now();
                 let (t, pos, _) = self.last_click;
                 let double = now - t < Duration::from_millis(400) && (pos.0 - self.pointer_pos.0).abs() < 5.0;
                 self.last_click = (now, self.pointer_pos, 1);
                 if double {
-                    // Duplo clique na borda: largura padrão.
-                    self.ui.page_em = MEASURE_EM;
-                    self.ui.persist_state();
+                    // Duplo clique na borda: esta página volta à largura padrão.
+                    if let Some(pg) = self.ui.tab_mut().pages.get_mut(pi) {
+                        pg.em = None;
+                    }
+                    self.save_page_widths();
                     self.last_click = (now - Duration::from_secs(10), self.pointer_pos, 0);
                 } else {
-                    let w0 = self.ui.page_em * self.ui.font_px();
-                    self.ui.page_drag = Some((px, w0));
+                    let em = self.ui.tab().pages.get(pi).and_then(|p| p.em).unwrap_or(self.ui.page_em);
+                    let w0 = em * self.ui.font_px();
+                    self.ui.page_drag = Some((px, w0, pi));
                 }
                 self.set_cursor_icon(CursorIcon::EwResize);
                 self.request_redraw();
@@ -8768,6 +9326,12 @@ impl App {
     }
 
     fn on_pointer_release(&mut self, button: u32) {
+        if button == BTN_LEFT {
+            if let Some(pk) = self.ui.picker.as_mut() {
+                pk.drag = None;
+                return;
+            }
+        }
         if button == BTN_LEFT && self.ui.draw_ed.as_ref().is_some_and(|d| d.ed.dragging()) {
             let (px, py) = self.phys();
             let p = self.draw_units(px, py).unwrap_or_default();
@@ -8775,8 +9339,13 @@ impl App {
             self.draw_out(out);
             return;
         }
+        if button == BTN_LEFT && self.ui.line_drag.is_some() {
+            self.line_drag_drop();
+            self.on_pointer_motion();
+            return;
+        }
         if button == BTN_LEFT && self.ui.page_drag.take().is_some() {
-            self.ui.persist_state();
+            self.save_page_widths();
             self.request_redraw();
             self.on_pointer_motion();
             return;

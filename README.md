@@ -84,7 +84,7 @@ de novo sobre um trecho já formatado remove a formatação.
 | `Ctrl+Shift+S` | ~~riscado~~ | `~~texto~~` |
 | `Ctrl+E` | `código` | `` `texto` `` |
 | `Ctrl+K` | link | `[texto](https://)` (edite a URL) |
-| `Ctrl+Shift+C` | cor: abre a roda de cores (mouse), clique aplica, **0** remove, `#` digita o hex | `{#ff8800 texto}` |
+| `Ctrl+Shift+C` | cor: abre a roda de cores: clique e arraste ajusta, **OK**/`Enter` aplica, **0** remove, `#` digita o hex | `{#ff8800 texto}` |
 | `Ctrl+Shift+B` | fundo da nota: cor, opacidade, `T` transparente, **0** preto | (fora do `.md`) |
 
 Os marcadores ficam visíveis só na linha onde está o cursor; nas outras
@@ -135,8 +135,21 @@ Uma linha começando com `▾ ` (aberto) ou `▸ ` (fechado); o conteúdo são a
 linhas **recuadas** abaixo dela (2 espaços ou mais). Crie com `/toggle`.
 `Enter` no fim da linha do toggle já entra recuado. Clique no triângulo ou use
 `Ctrl+Enter` na linha para abrir/fechar. Fechado, as linhas recuadas somem e o
-cursor pula por cima delas. No arquivo fica exatamente assim (legível em
-qualquer editor):
+cursor pula por cima delas.
+
+- **Colar dentro do toggle:** tudo que você colar continua dentro dele, mesmo
+  com linhas em branco no meio (as linhas recebem o recuo do conteúdo).
+- **Sair do toggle:** `Enter` numa linha vazia no fim do conteúdo volta para
+  fora (como numa lista). Linha vazia no meio do conteúdo continua dentro.
+- **Arrastar linhas para dentro (ou para fora):** passe o mouse numa linha e
+  segure a alça `⠿` que aparece à esquerda. Uma barra azul mostra onde ela
+  vai cair e com qual recuo. Logo abaixo do título de um toggle, ou entre
+  linhas dele, a linha entra no toggle; no fim do conteúdo, solte com o mouse
+  sobre o texto para ficar dentro, ou na margem esquerda para ficar fora.
+  Arrastar o título leva o toggle inteiro. Funciona para qualquer linha de
+  texto, lista ou tarefa; `Ctrl+Z` desfaz.
+
+No arquivo fica exatamente assim (legível em qualquer editor):
 
 ```markdown
 ▸ Título do toggle
@@ -256,11 +269,13 @@ referências de design de tabelas (Few, Ström, NN/g, Tufte):
 
 ### Cores
 
-Selecione o trecho e aperte `Ctrl+Shift+C`: abre uma **roda de cores**. Passe
-o mouse pela roda (matiz e saturação) e pela barra ao lado (brilho): a seleção
-já mostra a cor como prévia. Clique (ou Enter) para aplicar, `0` remove a cor
-da seleção, `Esc` cancela. Sem seleção, a cor vale para o que você digitar em
-seguida. Para uma cor exata, aperte `#` e digite o hex (`#4dabf7`).
+Selecione o trecho e aperte `Ctrl+Shift+C`: abre uma **roda de cores**. Passar
+o mouse não muda nada: **clique e arraste** na roda (matiz e saturação) e depois
+na barra ao lado (brilho), um ajuste de cada vez; a seleção já mostra a cor
+como prévia. Para terminar, clique em **OK**, aperte `Enter` ou clique fora da
+roda; **Cancelar** (ou `Esc`) desfaz tudo. `0` remove a cor da seleção. Sem
+seleção, a cor vale para o que você digitar em seguida. Para uma cor exata,
+aperte `#` e digite o hex (`#4dabf7`).
 
 No arquivo fica `{#rrggbb texto}`; os marcadores nunca aparecem na tela, só o
 texto colorido. Pode envolver parte de uma palavra (`pal{#6ea8ff avr}a`) e
@@ -271,16 +286,16 @@ digitar (`{vermelho texto}`, `{green text}`).
 
 Cada nota pode ter a sua cor de fundo; o padrão é preto. Aperte
 `Ctrl+Shift+B` (ou "Fundo da nota…" no menu do botão direito): abre a roda de
-cores com uma barra a mais, de **opacidade**. A janela inteira já mostra a
-prévia enquanto você mexe.
+cores com uma barra a mais, de **opacidade**. Como na cor do texto, clique e
+arraste em cada controle; a janela inteira já mostra a prévia.
 
 | Na roda do fundo | Faz |
 |---|---|
-| roda / barra de brilho / barra de opacidade | escolhe a cor (prévia ao vivo) |
+| clicar e arrastar na roda / barra de brilho / barra de opacidade | escolhe a cor (prévia ao vivo) |
 | `#` e o hex | cor exata: `#1e3a5f`, `#fff8dc`, `#00000080` (meio transparente), `#fff` |
 | `T` | opacidade zero: **fundo totalmente transparente** |
 | `0` | volta ao preto padrão |
-| clique ou `Enter` / `Esc` | aplica / cancela |
+| **OK**, `Enter` ou clicar fora / **Cancelar** ou `Esc` | aplica / cancela |
 
 - **Transparente**: só o texto, as linhas e os ícones aparecem; o que está
   atrás da janela (vídeo, imagem, outra janela) fica visível. Útil para gravar
@@ -336,17 +351,19 @@ para outra família.
 
 ### Páginas lado a lado
 
-A largura da página é fixa (a medida de leitura), mas a nota pode ter várias
-páginas lado a lado, cada uma com o próprio texto, rolagem e desfazer:
+A nota pode ter várias páginas lado a lado, cada uma com o próprio texto,
+rolagem, desfazer e largura:
 
 - **Criar:** o botão `+` à direita da última página, `Ctrl+Alt+N` (página
   nova logo depois da atual) ou `/página` no menu `/`.
 - **Navegar:** clique numa página para escrever nela; `Alt+←` / `Alt+→` vão
   para a página anterior/seguinte; a roda do mouse rola a página que está sob
   ele; `Shift+roda` ou o deslize horizontal do touchpad andam entre as páginas.
-- **Largura:** arraste a borda direita de qualquer página (o cursor vira a
-  seta de ajuste); todas as páginas mudam juntas, com mínimo de 20 em
-  (~37 caracteres). Duplo clique na borda volta ao padrão (38 em).
+- **Largura:** arraste a borda direita de uma página (o cursor vira a seta de
+  ajuste): só aquela página muda, então cada página da mesma nota pode ter
+  uma largura (mínimo de 20 em, ~37 caracteres). Duplo clique na borda volta
+  ao padrão (38 em). As larguras ficam guardadas por nota em
+  `~/.local/share/fastnotes/larguras`, fora do `.md`.
 - **Apagar:** numa página vazia, `Backspace` a remove.
 - No arquivo, as páginas ficam separadas por uma linha `<!-- página -->`
   (comentário HTML, invisível em outros leitores de Markdown).
@@ -367,7 +384,11 @@ página ao lado. Clicar fora da seleção move o cursor antes de abrir o menu.
 `/desenho` (ou "Desenho" no menu do botão direito) cria um quadro de desenho
 vetorial no meio da nota. Clique nele para editar: aparece a barra de
 ferramentas no alto e, com algo selecionado, o painel de propriedades. Clique
-fora, `Esc` sem nada selecionado ou **Concluir** saem.
+fora, `Esc` (até sair) ou **Concluir** saem. A ferramenta escolhida continua
+ativa depois de desenhar (a forma nova fica selecionada, com o painel), e na
+próxima vez que você abrir um desenho ela já vem selecionada. `Q` alterna
+essa trava. `Esc` vai um passo por vez: tira a seleção, volta para a Seleção
+e, por fim, sai.
 
 | Ferramenta | Atalho | |
 |---|---|---|
@@ -378,13 +399,17 @@ fora, `Esc` sem nada selecionado ou **Concluir** saem.
 | Seta | `A` ou `5` | `Shift` trava em 45°; a ponta gruda numa forma e acompanha quando ela se move |
 | Linha | `L` ou `6` | |
 | Lápis | `P` ou `7` | traço livre |
-| Texto | `T` ou `8` | clique e digite; `Esc` termina |
+| Texto | `T` ou `8` | clique e digite; `Esc` termina. Tamanho padrão: P |
 | Triângulo | `G` ou `9` | |
 | Borracha | `E` ou `0` | clique ou arraste sobre os elementos |
 
 - **Rótulo:** duplo clique numa forma ou seta (ou `Enter` com ela
   selecionada) escreve o texto dentro dela, centralizado; duplo clique no
   vazio cria um texto solto.
+- **Editando um texto:** `←`/`→` movem o cursor (`Ctrl`: por palavra),
+  `↑`/`↓` trocam de linha, `Home`/`End` vão ao início/fim da linha, `Shift`
+  com essas teclas seleciona, `Ctrl+A` seleciona o texto todo da caixa,
+  `Delete` apaga para a frente e `Enter` quebra a linha.
 - **Propriedades** (da seleção, e dos próximos elementos): cor do traço (8),
   fundo (nenhum + 8), padrão do fundo (hachura, cruzado, sólido), espessura
   (fina, média, grossa), traçado (contínuo, tracejado, pontilhado), cantos
@@ -393,9 +418,8 @@ fora, `Esc` sem nada selecionado ou **Concluir** saem.
   (P, M, G, GG) e opacidade.
 - **Ações:** `Ctrl+D` duplica, `Delete` apaga, `Ctrl+A` seleciona tudo,
   setas movem 1 unidade (`Shift`: 10), `Ctrl+]`/`Ctrl+[` uma camada para
-  frente/trás (com `Shift`, até o topo/fundo), `Q` trava a ferramenta (ela
-  continua ativa depois de desenhar). Linhas e setas: arraste um ponto pela
-  alça para mudá-lo.
+  frente/trás (com `Shift`, até o topo/fundo). Linhas e setas: arraste um
+  ponto pela alça para mudá-lo.
 - **Tamanho:** o quadro cresce sozinho para caber o que você desenha; a borda
   de baixo também arrasta a altura. A largura é a da página.
 - **Desfazer:** cada ação é uma alteração da nota: `Ctrl+Z`/`Ctrl+Shift+Z`

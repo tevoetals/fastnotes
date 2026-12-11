@@ -1,6 +1,7 @@
 //! Armazenamento: um arquivo `.md` UTF-8 puro por nota, mais um arquivo
 //! `state` minúsculo (última nota, tamanho da janela, zoom) e um `fundos`
-//! com a cor de fundo das notas que não usam o preto padrão.
+//! com a cor de fundo das notas que não usam o preto padrão e um `larguras`
+//! com a largura das páginas de cada nota (quando não é a padrão).
 
 use std::fs;
 use std::io::{self, Read};
@@ -35,6 +36,7 @@ pub struct Store {
     pub images_dir: PathBuf,
     state_path: PathBuf,
     bg_path: PathBuf,
+    widths_path: PathBuf,
 }
 
 /// Fundo padrão das notas (RRGGBBAA): preto opaco.
@@ -57,7 +59,7 @@ impl Store {
         fs::create_dir_all(&notes_dir)?;
         fs::create_dir_all(&trash_dir)?;
         let images_dir = base.join("images");
-        Ok(Store { state_path: base.join("state"), bg_path: base.join("fundos"), base_dir: base, notes_dir, trash_dir, images_dir })
+        Ok(Store { state_path: base.join("state"), bg_path: base.join("fundos"), widths_path: base.join("larguras"), base_dir: base, notes_dir, trash_dir, images_dir })
     }
 
     /// Todas as notas, mais recente primeiro.
@@ -120,35 +122,55 @@ impl Store {
         path
     }
 
-    /// Linhas `nome-do-arquivo.md rrggbbaa` (só notas com fundo próprio).
-    fn bg_entries(&self) -> Vec<(String, u32)> {
-        let Ok(s) = fs::read_to_string(&self.bg_path) else { return Vec::new() };
+    /// Linhas `nome-do-arquivo.md valor` de um arquivo de propriedades por nota.
+    fn prop_entries(file: &Path) -> Vec<(String, String)> {
+        let Ok(s) = fs::read_to_string(file) else { return Vec::new() };
         s.lines()
             .filter_map(|l| {
-                let (name, hex) = l.rsplit_once(' ')?;
-                Some((name.to_string(), u32::from_str_radix(hex.trim(), 16).ok()?))
+                let (name, v) = l.rsplit_once(' ')?;
+                Some((name.to_string(), v.trim().to_string()))
             })
             .collect()
     }
 
+    fn prop_of(file: &Path, path: &Path) -> Option<String> {
+        let name = path.file_name()?.to_str()?;
+        Self::prop_entries(file).into_iter().find(|(n, _)| n == name).map(|(_, v)| v)
+    }
+
+    /// Grava (ou, com `None`, tira) a propriedade da nota; escrita atômica.
+    fn set_prop(file: &Path, path: &Path, value: Option<String>) {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return };
+        let mut entries: Vec<(String, String)> = Self::prop_entries(file).into_iter().filter(|(n, _)| n != name).collect();
+        if let Some(v) = value {
+            entries.push((name.to_string(), v));
+        }
+        let body: String = entries.iter().map(|(n, v)| format!("{n} {v}\n")).collect();
+        let tmp = file.with_extension("tmp");
+        if fs::write(&tmp, body).is_ok() {
+            let _ = fs::rename(&tmp, file);
+        }
+    }
+
     /// Cor de fundo da nota em `path` (RRGGBBAA).
     pub fn bg_of(&self, path: &Path) -> u32 {
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return DEFAULT_BG };
-        self.bg_entries().into_iter().find(|(n, _)| n == name).map_or(DEFAULT_BG, |(_, c)| c)
+        Self::prop_of(&self.bg_path, path).and_then(|v| u32::from_str_radix(&v, 16).ok()).unwrap_or(DEFAULT_BG)
     }
 
     /// Guarda a cor de fundo da nota (o padrão some do arquivo).
     pub fn set_bg(&self, path: &Path, color: u32) {
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return };
-        let mut entries: Vec<(String, u32)> = self.bg_entries().into_iter().filter(|(n, _)| n != name).collect();
-        if color != DEFAULT_BG {
-            entries.push((name.to_string(), color));
-        }
-        let body: String = entries.iter().map(|(n, c)| format!("{n} {c:08x}\n")).collect();
-        let tmp = self.bg_path.with_extension("tmp");
-        if fs::write(&tmp, body).is_ok() {
-            let _ = fs::rename(&tmp, &self.bg_path);
-        }
+        Self::set_prop(&self.bg_path, path, (color != DEFAULT_BG).then(|| format!("{color:08x}")));
+    }
+
+    /// Largura de cada página da nota, em em (`None` = largura padrão).
+    /// No arquivo `larguras`: `nota.md 38,_,52.5`.
+    pub fn widths_of(&self, path: &Path) -> Vec<Option<f32>> {
+        Self::prop_of(&self.widths_path, path).map_or_else(Vec::new, |v| v.split(',').map(|p| p.parse().ok()).collect())
+    }
+
+    pub fn set_widths(&self, path: &Path, widths: &[Option<f32>]) {
+        let v = widths.iter().any(Option::is_some).then(|| widths.iter().map(|w| w.map_or("_".to_string(), |w| format!("{w:.1}"))).collect::<Vec<_>>().join(","));
+        Self::set_prop(&self.widths_path, path, v);
     }
 
     pub fn load_state(&self) -> State {

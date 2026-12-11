@@ -159,6 +159,8 @@ impl Default for Style {
             dash: Dash::Solid,
             round: true,
             opacity: 100,
+            // Valor implícito no arquivo (`fs=` omitido): não muda, ou os
+            // desenhos já gravados mudariam de tamanho.
             font: 20.0,
             start: Head::None,
             end: Head::None,
@@ -1102,18 +1104,35 @@ pub struct Out {
     pub commit: bool,
 }
 
+/// Movimentos do cursor dentro de um texto do desenho.
+#[derive(Clone, Copy, PartialEq)]
+pub enum CaretMove {
+    Left,
+    Right,
+    WordLeft,
+    WordRight,
+    Home,
+    End,
+    Up,
+    Down,
+}
+
 pub struct Editor {
     /// Linha da cerca ```desenho na página.
     pub line: usize,
     pub doc: Doc,
     pub tool: Tool,
-    /// Q: a ferramenta continua ativa depois de desenhar.
+    /// A ferramenta continua ativa depois de desenhar (padrão; Q alterna).
     pub lock: bool,
     pub sel: Vec<u32>,
     /// Estilo dos próximos elementos (e o mostrado na barra sem seleção).
     pub style: Style,
     /// Texto sendo digitado (id do elemento).
     pub typing: Option<u32>,
+    /// Posição do cursor no texto em digitação (byte).
+    pub caret: usize,
+    /// Outra ponta da seleção dentro do texto (Shift+setas, Ctrl+A).
+    pub anchor: Option<usize>,
     drag: Drag,
     /// Ponteiro (unidades), para o cursor e a prévia da borracha.
     pub hover: P,
@@ -1121,7 +1140,7 @@ pub struct Editor {
 
 impl Editor {
     pub fn new(line: usize, doc: Doc) -> Editor {
-        Editor { line, doc, tool: Tool::Select, lock: false, sel: Vec::new(), style: Style::default(), typing: None, drag: Drag::None, hover: (0.0, 0.0) }
+        Editor { line, doc, tool: Tool::Select, lock: true, sel: Vec::new(), style: Style { font: FONTS[0], ..Style::default() }, typing: None, caret: 0, anchor: None, drag: Drag::None, hover: (0.0, 0.0) }
     }
 
     pub fn dragging(&self) -> bool {
@@ -1193,7 +1212,7 @@ impl Editor {
                         let e = self.doc.get(id).expect("existe");
                         if e.kind != Kind::Free {
                             self.sel = vec![id];
-                            self.typing = Some(id);
+                            self.begin_typing(id);
                             return out;
                         }
                     } else {
@@ -1268,7 +1287,7 @@ impl Editor {
         e.st.bg = None;
         self.doc.els.push(e);
         self.sel = vec![id];
-        self.typing = Some(id);
+        self.begin_typing(id);
         Out { redraw: true, commit: false }
     }
 
@@ -1440,10 +1459,10 @@ impl Editor {
                     }
                     self.doc.fix_bindings();
                     out.commit = true;
+                    // A forma nova fica selecionada (painel de estilo) e,
+                    // com a trava (padrão), a ferramenta continua a mesma.
                     if !self.lock {
                         self.tool = Tool::Select;
-                    } else {
-                        self.sel.clear();
                     }
                 } else {
                     self.doc.els.retain(|e| e.id != id);
@@ -1584,7 +1603,8 @@ impl Editor {
         Out { redraw: true, commit: true }
     }
 
-    /// Esc: termina o texto, limpa a seleção ou (devolve `false`) sai do desenho.
+    /// Esc: termina o texto, limpa a seleção, volta à ferramenta Seleção ou
+    /// (devolve `false`) sai do desenho.
     pub fn escape(&mut self) -> (bool, Out) {
         if self.typing.is_some() {
             return (true, self.finish_typing());
@@ -1593,8 +1613,12 @@ impl Editor {
             self.drag = Drag::None;
             return (true, Out { redraw: true, commit: false });
         }
-        if !self.sel.is_empty() || self.tool != Tool::Select {
+        // Um Esc por vez: tira a seleção, depois volta à Seleção, depois sai.
+        if !self.sel.is_empty() {
             self.sel.clear();
+            return (true, Out { redraw: true, commit: false });
+        }
+        if self.tool != Tool::Select {
             self.tool = Tool::Select;
             return (true, Out { redraw: true, commit: false });
         }
@@ -1603,25 +1627,143 @@ impl Editor {
 
     // ---------- texto ----------
 
+    /// Começa a digitar no elemento `id`, com o cursor no fim do texto.
+    pub fn begin_typing(&mut self, id: u32) {
+        self.typing = Some(id);
+        self.caret = self.doc.get(id).map_or(0, |e| e.text.len());
+        self.anchor = None;
+    }
+
+    /// Trecho selecionado do texto em digitação (início, fim), se houver.
+    pub fn text_sel(&self) -> Option<(usize, usize)> {
+        let a = self.anchor?;
+        (a != self.caret).then(|| (a.min(self.caret), a.max(self.caret)))
+    }
+
+    fn typing_text(&self) -> &str {
+        self.typing.and_then(|id| self.doc.get(id)).map_or("", |e| e.text.as_str())
+    }
+
+    /// Apaga o trecho selecionado (se houver); devolve se apagou.
+    fn delete_text_sel(&mut self) -> bool {
+        let Some((a, b)) = self.text_sel() else {
+            self.anchor = None;
+            return false;
+        };
+        if let Some(e) = self.typing.and_then(|id| self.doc.get_mut(id)) {
+            e.text.replace_range(a..b, "");
+        }
+        self.caret = a;
+        self.anchor = None;
+        true
+    }
+
     pub fn type_str(&mut self, s: &str) -> Out {
         let Some(id) = self.typing else { return Out::default() };
+        self.delete_text_sel();
         if let Some(e) = self.doc.get_mut(id) {
-            e.text.push_str(s);
+            let at = self.caret.min(e.text.len());
+            e.text.insert_str(at, s);
+            self.caret = at + s.len();
         }
         Out { redraw: true, commit: false }
     }
 
     pub fn backspace(&mut self) -> Out {
         let Some(id) = self.typing else { return Out::default() };
-        if let Some(e) = self.doc.get_mut(id) {
-            e.text.pop();
+        if !self.delete_text_sel() {
+            if let Some(e) = self.doc.get_mut(id) {
+                let at = self.caret.min(e.text.len());
+                if let Some(c) = e.text[..at].chars().next_back() {
+                    e.text.replace_range(at - c.len_utf8()..at, "");
+                    self.caret = at - c.len_utf8();
+                }
+            }
         }
+        Out { redraw: true, commit: false }
+    }
+
+    /// Delete: apaga o caractere depois do cursor.
+    pub fn delete_forward(&mut self) -> Out {
+        let Some(id) = self.typing else { return Out::default() };
+        if !self.delete_text_sel() {
+            if let Some(e) = self.doc.get_mut(id) {
+                let at = self.caret.min(e.text.len());
+                if let Some(c) = e.text[at..].chars().next() {
+                    e.text.replace_range(at..at + c.len_utf8(), "");
+                }
+            }
+        }
+        Out { redraw: true, commit: false }
+    }
+
+    /// Ctrl+A no texto: seleciona o texto todo da caixa.
+    pub fn select_all_text(&mut self) -> Out {
+        if self.typing.is_none() {
+            return Out::default();
+        }
+        self.anchor = Some(0);
+        self.caret = self.typing_text().len();
+        Out { redraw: true, commit: false }
+    }
+
+    /// Move o cursor do texto; com `extend` (Shift) estende a seleção.
+    pub fn move_caret(&mut self, m: CaretMove, extend: bool) -> Out {
+        if self.typing.is_none() {
+            return Out::default();
+        }
+        let t = self.typing_text();
+        let at = self.caret.min(t.len());
+        // Sem Shift, setas laterais com seleção vão para a ponta dela.
+        if !extend {
+            if let Some((a, b)) = self.text_sel() {
+                if matches!(m, CaretMove::Left | CaretMove::Right) {
+                    self.caret = if m == CaretMove::Left { a } else { b };
+                    self.anchor = None;
+                    return Out { redraw: true, commit: false };
+                }
+            }
+        }
+        let line_start = t[..at].rfind('\n').map_or(0, |i| i + 1);
+        let line_end = t[at..].find('\n').map_or(t.len(), |i| at + i);
+        let col = t[line_start..at].chars().count();
+        // Byte da coluna `col` (em caracteres) na linha que começa em `start`.
+        let at_col = |start: usize| {
+            let end = t[start..].find('\n').map_or(t.len(), |i| start + i);
+            t[start..end].char_indices().nth(col).map_or(end, |(i, _)| start + i)
+        };
+        let new = match m {
+            CaretMove::Left => t[..at].chars().next_back().map_or(at, |c| at - c.len_utf8()),
+            CaretMove::Right => t[at..].chars().next().map_or(at, |c| at + c.len_utf8()),
+            CaretMove::WordLeft => {
+                let head = t[..at].trim_end();
+                head.rfind(|c: char| c.is_whitespace()).map_or(0, |i| i + 1)
+            }
+            CaretMove::WordRight => {
+                let rest = &t[at..];
+                let skip = rest.len() - rest.trim_start().len();
+                rest[skip..].find(|c: char| c.is_whitespace()).map_or(t.len(), |i| at + skip + i)
+            }
+            CaretMove::Home => line_start,
+            CaretMove::End => line_end,
+            CaretMove::Up if line_start > 0 => at_col(t[..line_start - 1].rfind('\n').map_or(0, |i| i + 1)),
+            CaretMove::Up => 0,
+            CaretMove::Down if line_end < t.len() => at_col(line_end + 1),
+            CaretMove::Down => t.len(),
+        };
+        if extend {
+            self.anchor.get_or_insert(at);
+        } else {
+            self.anchor = None;
+        }
+        self.caret = new;
         Out { redraw: true, commit: false }
     }
 
     /// Termina a digitação: texto vazio some; senão grava.
     pub fn finish_typing(&mut self) -> Out {
         let Some(id) = self.typing.take() else { return Out::default() };
+        self.anchor = None;
         if self.doc.get(id).is_some_and(|e| e.kind == Kind::Text && e.text.trim().is_empty()) {
             self.remove(&[id]);
             return Out { redraw: true, commit: false };
@@ -1714,6 +1856,33 @@ mod tests {
     }
 
     #[test]
+    fn text_caret_editing() {
+        let mut ed = Editor::new(0, Doc::default());
+        ed.set_tool(Tool::Text);
+        ed.press((10.0, 10.0), false, 1);
+        ed.type_str("olá mundo");
+        ed.move_caret(CaretMove::WordLeft, false);
+        ed.type_str("bom ");
+        assert_eq!(ed.doc.els[0].text, "olá bom mundo");
+        ed.move_caret(CaretMove::Home, false);
+        ed.move_caret(CaretMove::Right, false);
+        ed.move_caret(CaretMove::Right, true);
+        ed.move_caret(CaretMove::Right, true);
+        ed.type_str("i");
+        assert_eq!(ed.doc.els[0].text, "oi bom mundo");
+        ed.move_caret(CaretMove::End, false);
+        ed.type_str("\nsegunda");
+        ed.move_caret(CaretMove::Up, false);
+        assert_eq!(ed.caret, 7);
+        ed.move_caret(CaretMove::Down, true);
+        assert_eq!(ed.text_sel(), Some((7, 20)));
+        ed.select_all_text();
+        ed.backspace();
+        assert_eq!(ed.doc.els[0].text, "");
+        assert_eq!(ed.style.font, 16.0);
+    }
+
+    #[test]
     fn editing_flow() {
         let mut ed = Editor::new(0, Doc::default());
         ed.set_tool(Tool::Rect);
@@ -1721,7 +1890,9 @@ mod tests {
         ed.motion((110.0, 60.0), false);
         let out = ed.release((110.0, 60.0));
         assert!(out.commit);
-        assert_eq!(ed.tool, Tool::Select);
+        // A ferramenta continua a mesma; a forma nova fica selecionada.
+        assert_eq!(ed.tool, Tool::Rect);
+        assert_eq!(ed.sel, vec![1]);
         assert_eq!(ed.doc.els[0].bounds(), (10.0, 10.0, 110.0, 60.0));
         // Seta do retângulo até o vazio, depois uma elipse onde ela termina.
         ed.set_tool(Tool::Arrow);
