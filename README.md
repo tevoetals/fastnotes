@@ -147,7 +147,9 @@ cursor pula por cima delas.
   linhas dele, a linha entra no toggle; no fim do conteúdo, solte com o mouse
   sobre o texto para ficar dentro, ou na margem esquerda para ficar fora.
   Arrastar o título leva o toggle inteiro. Funciona para qualquer linha de
-  texto, lista ou tarefa; `Ctrl+Z` desfaz.
+  texto, lista ou tarefa; `Ctrl+Z` desfaz. **Clicar** na alça sem arrastar
+  seleciona a linha (com o que estiver recuado sob ela) e abre o menu de
+  ações ao lado.
 
 No arquivo fica exatamente assim (legível em qualquer editor):
 
@@ -356,15 +358,26 @@ rolagem, desfazer e largura:
 
 - **Criar:** o botão `+` à direita da última página, `Ctrl+Alt+N` (página
   nova logo depois da atual) ou `/página` no menu `/`.
-- **Navegar:** clique numa página para escrever nela; `Alt+←` / `Alt+→` vão
-  para a página anterior/seguinte; a roda do mouse rola a página que está sob
-  ele; `Shift+roda` ou o deslize horizontal do touchpad andam entre as páginas.
+- **Navegar:** clique numa página para escrever nela; a roda do mouse rola a
+  página que está sob ele; `Shift+roda` ou o deslize horizontal do touchpad
+  andam entre as páginas.
+- **Atalhos de página:** `Alt+←` / `Alt+→` vão para a página anterior/seguinte
+  e `Alt+1`…`Alt+9` direto para a página com esse número. O cursor vai para o
+  fim da última linha escrita da página, e a página fica no meio da janela.
+- **Barras de rolagem:** com mais de uma página que não cabe na janela,
+  aparece uma barra embaixo para andar entre as páginas; quando o texto da
+  página atual passa da altura da janela, aparece outra na direita. Arraste a
+  barra ou clique no trilho para pular. Elas só aparecem quando há o que rolar.
 - **Largura:** arraste a borda direita de uma página (o cursor vira a seta de
   ajuste): só aquela página muda, então cada página da mesma nota pode ter
   uma largura (mínimo de 20 em, ~37 caracteres). Duplo clique na borda volta
   ao padrão (38 em). As larguras ficam guardadas por nota em
   `~/.local/share/fastnotes/larguras`, fora do `.md`.
-- **Apagar:** numa página vazia, `Backspace` a remove.
+- **Apagar:** a lixeira no canto de cima da página (aparece na página atual
+  ou sob o mouse) apaga a página: clique uma vez e ela fica vermelha pedindo
+  confirmação, clique de novo para apagar. O texto da página vai para a
+  lixeira das notas (`trash/`), e `Ctrl+Z` não traz de volta. A página 1 não
+  tem lixeira. Numa página vazia, `Backspace` também a remove.
 - No arquivo, as páginas ficam separadas por uma linha `<!-- página -->`
   (comentário HTML, invisível em outros leitores de Markdown).
 
@@ -499,7 +512,7 @@ O app dá os avisos do PC enquanto está aberto; com o bot do Telegram ligado
 | `Ctrl+←/→`, `Ctrl+Backspace/Delete` | Mover/apagar por palavra |
 | `Ctrl+=` / `Ctrl+Shift+-` / `Ctrl+0`, `Ctrl+roda`, `Ctrl+` `+`/`-` do teclado numérico | Zoom do texto |
 | `Ctrl+-` | Divisor da tela inteira (`___`) |
-| `Alt+←` / `Alt+→`, `Ctrl+Alt+N` | Página anterior / seguinte, página nova |
+| `Alt+←` / `Alt+→`, `Alt+1`…`9`, `Ctrl+Alt+N` | Página anterior / seguinte / número N (centraliza e vai à última linha escrita), página nova |
 | `Esc` (sem seleção), `Ctrl+Q` | Sair (salva tudo antes) |
 
 Mouse: clique, arraste, duplo clique (palavra), triplo (linha), roda para rolar,

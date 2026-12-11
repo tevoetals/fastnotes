@@ -1065,6 +1065,8 @@ struct Tab {
     hscroll: f32,
     /// Trazer a página atual para a vista no próximo desenho.
     reveal: bool,
+    /// Centralizar a página atual na janela no próximo desenho (atalho de página).
+    center: bool,
     path: Option<PathBuf>,
     saved_text: String,
     /// mtime do arquivo na última leitura/gravação feita pelo app: outra
@@ -1290,6 +1292,8 @@ fn cell_index(pipes: &[usize], idx: usize, ncells: usize) -> usize {
 const COL_MIN_W: f32 = 48.0;
 /// Meia largura da área de arraste do divisor de colunas.
 const COL_GRIP: i32 = 5;
+/// Tempo para o segundo clique na lixeira da página confirmar.
+const PAGE_TRASH_CONFIRM: Duration = Duration::from_secs(4);
 
 /// Larguras em px a partir das porcentagens de `::: 30 70`, relativas à
 /// largura de leitura `base` (faltando ou inválidas → iguais, somando 100 %).
@@ -1363,6 +1367,7 @@ impl Tab {
             cur: 0,
             hscroll: 0.0,
             reveal: false,
+            center: false,
             path: None,
             saved_text: String::new(),
             disk_mtime: None,
@@ -1614,6 +1619,44 @@ impl Page {
 
     fn line_text(&self, i: usize) -> String {
         self.editor.with_buffer(|b| b.lines.get(i).map(|l| l.text().to_string()).unwrap_or_default())
+    }
+
+    /// Altura (px) de cada linha do buffer: a do layout quando a linha já foi
+    /// diagramada, senão uma estimativa (linhas escondidas ≈ 1 px).
+    fn line_heights(&self) -> Vec<f32> {
+        self.editor.with_buffer(|b| {
+            let lh = b.metrics().line_height;
+            b.lines
+                .iter()
+                .enumerate()
+                .map(|(i, l)| match l.layout_opt() {
+                    Some(ls) => ls.iter().map(|x| x.line_height_opt.unwrap_or(lh)).sum(),
+                    None if self.lines.get(i).is_some_and(|li| li.folded || (li.draw.is_some() && li.block != Block::Draw)) => 1.0,
+                    None => lh,
+                })
+                .collect()
+        })
+    }
+
+    /// Rolagem vertical: (topo visível, altura total, altura da vista), em px.
+    fn vmetrics(&self) -> (f32, f32, f32) {
+        let hs = self.line_heights();
+        let (scroll, view) = self.editor.with_buffer(|b| (b.scroll(), b.size().1.unwrap_or(0.0)));
+        let top = hs[..scroll.line.min(hs.len())].iter().sum::<f32>() + scroll.vertical;
+        (top, hs.iter().sum(), view)
+    }
+
+    /// Rola para que o topo visível fique em `y` px.
+    fn scroll_to_px(&mut self, y: f32) {
+        let hs = self.line_heights();
+        let mut acc = 0.0;
+        let mut line = 0;
+        while line + 1 < hs.len() && acc + hs[line] <= y {
+            acc += hs[line];
+            line += 1;
+        }
+        let vertical = (y - acc).max(0.0);
+        self.editor.with_buffer_mut(|b| b.set_scroll(cosmic_text::Scroll::new(line, vertical, 0.0)));
     }
 
     /// A linha pode ser arrastada pela alça ⠿ (não faz parte de tabela,
@@ -2438,6 +2481,37 @@ struct Hits {
     line_rows: Vec<(usize, i32, i32, i32)>,
     /// Alça ⠿ da linha sob o mouse: (área, linha).
     line_grip: Option<(Rect, usize)>,
+    /// Barras de rolagem: horizontal (entre páginas) e vertical (página atual).
+    hbar: Option<ScrollBar>,
+    vbar: Option<ScrollBar>,
+    /// Lixeiras das páginas (a primeira não tem): (botão, página).
+    page_trash: Vec<(Rect, usize)>,
+}
+
+/// Barra de rolagem desenhada: trilho, alça, tamanho total e da vista (px).
+#[derive(Clone, Copy)]
+struct ScrollBar {
+    track: Rect,
+    thumb: Rect,
+    total: f32,
+    view: f32,
+}
+
+impl ScrollBar {
+    /// Posição de rolagem (px) para a alça com o início em `p` (coordenada
+    /// no eixo da barra).
+    fn pos_at(&self, p: i32, vertical: bool) -> f32 {
+        let (t0, tlen, hlen) = if vertical { (self.track.y, self.track.h, self.thumb.h) } else { (self.track.x, self.track.w, self.thumb.w) };
+        let frac = ((p - t0) as f32 / (tlen - hlen).max(1) as f32).clamp(0.0, 1.0);
+        frac * (self.total - self.view).max(0.0)
+    }
+}
+
+/// Arraste de uma barra de rolagem: qual e onde a alça foi agarrada.
+#[derive(Clone, Copy)]
+struct BarDrag {
+    vertical: bool,
+    grab: i32,
 }
 
 /// Arraste de linhas pela alça ⠿: linhas `a..=b` (a linha e o que está
@@ -2448,6 +2522,9 @@ struct LineDrag {
     target: Option<(usize, usize)>,
     /// Indicador de onde cai: (x, y, largura).
     bar: Option<(i32, i32, i32)>,
+    /// Onde o arraste começou (sem mexer, o clique abre o menu da linha).
+    start: (i32, i32),
+    moved: bool,
 }
 
 /// Botões da barra de ferramentas e do painel de propriedades do desenho.
@@ -2529,6 +2606,9 @@ struct Ui {
     /// Linha sob o mouse (mostra a alça ⠿ para arrastá-la).
     line_hover: Option<usize>,
     line_drag: Option<LineDrag>,
+    bar_drag: Option<BarDrag>,
+    /// Lixeira de página clicada uma vez (pede confirmação): (página, quando).
+    page_trash_armed: Option<(usize, Instant)>,
     /// Imagem selecionada (linha, início do marcador): borda fina, sem cursor de texto.
     img_sel: Option<(usize, usize)>,
     /// Imagem sob o mouse (mesma chave).
@@ -2988,12 +3068,19 @@ impl Ui {
         let ox_base = editor.x + ml;
         let mut line_rows: Vec<(usize, i32, i32, i32)> = Vec::new();
         let mut line_x = ox_base;
+        let mut cur_vm = (0.0f32, 0.0f32, 0.0f32);
+        let mut page_trash: Vec<(Rect, usize)> = Vec::new();
         let oy = editor.y + mt;
         // Rolagem horizontal entre páginas: limitada e seguindo a página atual.
         let hs = {
             let view = (editor.w - 2 * ml).max(1);
             let tab = &mut self.tabs[self.active];
             let total = lefts.last().copied().unwrap_or(0) + widths.last().copied().unwrap_or(0);
+            if std::mem::take(&mut tab.center) {
+                tab.reveal = false;
+                let l = lefts[tab.cur.min(lefts.len() - 1)];
+                tab.hscroll = (l + cur_w / 2 - view / 2) as f32;
+            }
             if std::mem::take(&mut tab.reveal) {
                 let l = lefts[tab.cur.min(lefts.len() - 1)];
                 let r = l + cur_w;
@@ -3022,7 +3109,7 @@ impl Ui {
         let mut draw_places: Vec<(usize, usize, Rect)> = Vec::new();
         let div_active = self.col_div_active();
         {
-            let Ui { font_system, swash, tabs, active, traced, images, prof, img_sel, img_hover, img_ghost, .. } = self;
+            let Ui { font_system, swash, tabs, active, traced, images, prof, img_sel, img_hover, img_ghost, hover, .. } = self;
             let traced_flag = traced;
             let note = &mut tabs[*active];
             let (cur_page, npages) = (note.cur, note.pages.len());
@@ -3344,6 +3431,7 @@ impl Ui {
                     v
                 });
                 line_x = ox;
+                cur_vm = tab.vmetrics();
             }
             if !is_cur {
                 checkboxes.truncate(marks.0);
@@ -3357,6 +3445,12 @@ impl Ui {
             }
             canvas.set_clip(editor);
             page_rects.push((Rect::new(ox, editor.y, text_w as i32, editor.h), pi));
+            // Lixeira da página (a primeira não pode ser apagada): na faixa
+            // acima do texto, na página atual ou sob o mouse.
+            if pi > 0 && (is_cur || Rect::new(ox, editor.y, text_w as i32, editor.h).contains(hover.0, hover.1)) {
+                let b = ((mt as f32) * 0.9).round() as i32;
+                page_trash.push((Rect::new(ox + text_w as i32 - b, editor.y + (mt - b) / 2, b, b), pi));
+            }
             // Borda direita da página: alça para alargar/estreitar esta página.
             let gx = ox + text_w as i32 + page_gap / 2;
             if npages > 1 && pi + 1 < npages {
@@ -3430,6 +3524,53 @@ impl Ui {
         if let Some((x, y, w)) = self.line_drag.as_ref().and_then(|d| d.bar) {
             canvas.rect(x, y - 1, w, self.px(2.0).max(2), rgb(0x4d, 0xab, 0xf7));
         }
+
+        // ---- lixeira das páginas (clique duas vezes para apagar) ----
+        let armed = self.page_trash_armed.filter(|(_, t)| t.elapsed() < PAGE_TRASH_CONFIRM).map(|(p, _)| p);
+        for &(r, pi) in &page_trash {
+            if armed == Some(pi) {
+                canvas.rounded_rect(r.x, r.y, r.w, r.h, self.px(RADIUS_SM), rgb(0xc9, 0x2a, 0x2a));
+                let msg = "clique de novo para apagar a página";
+                let tw = self.text_w_cached(msg, UI_FONT_SM);
+                self.label(canvas, msg, r.x - self.px(SP2) - tw, r.y + r.h / 2, UI_FONT_SM, Weight::SEMIBOLD, rgb(0xff, 0x6b, 0x6b), 0, None);
+                self.icon_button(canvas, r, 2);
+            } else {
+                self.icon_button(canvas, r, 2);
+            }
+        }
+
+        // ---- barras de rolagem (só quando há o que rolar) ----
+        let bar_t = self.px(6.0).max(4);
+        let bar_m = self.px(3.0);
+        let bar_hot = |r: Rect, h: (i32, i32)| Rect::new(r.x - 4, r.y - 4, r.w + 8, r.h + 8).contains(h.0, h.1);
+        let hbar = {
+            let view = (editor.w - 2 * ml).max(1) as f32;
+            let total = (lefts.last().copied().unwrap_or(0) + widths.last().copied().unwrap_or(0)) as f32;
+            (widths.len() > 1 && total > view + 1.0).then(|| {
+                let track = Rect::new(editor.x + ml, editor.bottom() - bar_t - bar_m, view as i32, bar_t);
+                let tw = ((track.w as f32 * view / total) as i32).max(self.px(32.0)).min(track.w);
+                let tx = track.x + ((track.w - tw) as f32 * (hs as f32 / (total - view)).clamp(0.0, 1.0)) as i32;
+                ScrollBar { track, thumb: Rect::new(tx, track.y, tw, bar_t), total, view }
+            })
+        };
+        let vbar = {
+            let (top, total, view) = cur_vm;
+            (total > view + 1.0 && view > 0.0).then(|| {
+                let bottom = editor.bottom() - if hbar.is_some() { bar_t + bar_m * 2 } else { bar_m };
+                let track = Rect::new(editor.right() - bar_t - bar_m, editor.y + bar_m, bar_t, bottom - editor.y - bar_m);
+                let th = ((track.h as f32 * view / total) as i32).max(self.px(32.0)).min(track.h);
+                let ty = track.y + ((track.h - th) as f32 * (top / (total - view)).clamp(0.0, 1.0)) as i32;
+                ScrollBar { track, thumb: Rect::new(track.x, ty, bar_t, th), total, view }
+            })
+        };
+        for (bar, vertical) in [(hbar, false), (vbar, true)] {
+            let Some(b) = bar else { continue };
+            let active = self.bar_drag.is_some_and(|d| d.vertical == vertical);
+            let hot = active || bar_hot(b.track, self.hover);
+            canvas.rounded_rect(b.track.x, b.track.y, b.track.w, b.track.h, bar_t / 2, white(if hot { 0x14 } else { 0x00 }));
+            let th = b.thumb;
+            canvas.rounded_rect(th.x, th.y, th.w, th.h, bar_t / 2, white(if active { 0x90 } else if hot { 0x66 } else { 0x38 }));
+        }
         canvas.reset_clip();
 
         // ---- rodapé ----
@@ -3489,6 +3630,9 @@ impl Ui {
             draw_panels,
             line_rows,
             line_grip,
+            hbar,
+            vbar,
+            page_trash,
         };
     }
 
@@ -4857,6 +5001,8 @@ fn main() {
         page_hover: None,
         line_hover: None,
         line_drag: None,
+        bar_drag: None,
+        page_trash_armed: None,
         traced: false,
         prof: Prof::new(),
         labels: Vec::new(),
@@ -7675,6 +7821,47 @@ impl App {
         self.switch_page(next);
     }
 
+    /// Atalho de página (Alt+←/→, Alt+1…9): vai para a página `pi`, com o
+    /// cursor no fim da última linha escrita e a página no meio da janela.
+    fn go_page(&mut self, pi: usize) {
+        if pi >= self.ui.tab().pages.len() {
+            return;
+        }
+        self.switch_page(pi);
+        let tab = self.ui.tab_mut();
+        tab.center = true;
+        let n = tab.editor.with_buffer(|b| b.lines.len());
+        let last = (0..n).rev().find(|&i| !tab.line_text(i).trim().is_empty() && !tab.lines.get(i).is_some_and(|l| l.skip_cursor())).unwrap_or(0);
+        let len = tab.line_text(last).len();
+        tab.editor.set_selection(Selection::None);
+        tab.editor.set_cursor(Cursor::new(last, len));
+        self.request_redraw();
+    }
+
+    /// Lixeira da página `pi` (nunca a primeira). O texto dela vai para a
+    /// lixeira das notas antes de sumir.
+    fn delete_page_at(&mut self, pi: usize) {
+        if pi == 0 || pi >= self.ui.tab().pages.len() {
+            return;
+        }
+        let text = self.ui.tab().pages[pi].page_text();
+        if !text.trim().is_empty() {
+            let stem = self.ui.tab().path.as_ref().and_then(|p| p.file_stem()).and_then(|s| s.to_str()).unwrap_or("nota").to_string();
+            let dest = self.ui.store.trash_dir.join(format!("{stem}.pagina-{}-{}.md", pi + 1, store::stamp()));
+            let _ = std::fs::write(dest, &text);
+        }
+        let tab = self.ui.tab_mut();
+        tab.pages.remove(pi);
+        if tab.cur >= pi {
+            tab.cur = tab.cur.saturating_sub(1);
+        }
+        let to = tab.cur.min(tab.pages.len() - 1);
+        tab.status = format!("página {} apagada (o texto está na lixeira)", pi + 1);
+        self.page_changed();
+        self.save_page_widths();
+        self.switch_page(to);
+    }
+
     /// Apaga a página atual (só se houver outra).
     fn delete_page(&mut self) {
         let tab = self.ui.tab_mut();
@@ -7852,13 +8039,51 @@ impl App {
         }
     }
 
+    // ---------- barras de rolagem ----------
+
+    /// Clique numa barra de rolagem: na alça agarra; no trilho, pula para lá.
+    fn bar_press(&mut self, px: i32, py: i32) -> bool {
+        for (bar, vertical) in [(self.ui.hits.hbar, false), (self.ui.hits.vbar, true)] {
+            let Some(b) = bar else { continue };
+            if !Rect::new(b.track.x - 4, b.track.y - 4, b.track.w + 8, b.track.h + 8).contains(px, py) {
+                continue;
+            }
+            let on_thumb = b.thumb.contains(px, py);
+            let grab = match (on_thumb, vertical) {
+                (true, true) => py - b.thumb.y,
+                (true, false) => px - b.thumb.x,
+                (false, true) => b.thumb.h / 2,
+                (false, false) => b.thumb.w / 2,
+            };
+            let d = BarDrag { vertical, grab };
+            self.ui.bar_drag = Some(d);
+            self.bar_drag_to(d, px, py);
+            return true;
+        }
+        false
+    }
+
+    fn bar_drag_to(&mut self, d: BarDrag, px: i32, py: i32) {
+        let bar = if d.vertical { self.ui.hits.vbar } else { self.ui.hits.hbar };
+        let Some(b) = bar else { return };
+        let pos = b.pos_at(if d.vertical { py } else { px } - d.grab, d.vertical);
+        let tab = self.ui.tab_mut();
+        if d.vertical {
+            tab.scroll_to_px(pos);
+        } else {
+            tab.hscroll = pos;
+        }
+        self.request_redraw();
+    }
+
     // ---------- arrastar linhas pela alça ⠿ ----------
 
     fn line_drag_start(&mut self, line: usize) {
         let tab = self.ui.tab();
         // A linha leva junto o que está recuado sob ela (conteúdo de toggle, sub-itens).
         let b = tab.toggle_end(line);
-        self.ui.line_drag = Some(LineDrag { a: line, b, target: None, bar: None });
+        let (px, py) = self.phys();
+        self.ui.line_drag = Some(LineDrag { a: line, b, target: None, bar: None, start: (px, py), moved: false });
         self.set_cursor_icon(CursorIcon::Grabbing);
         self.request_redraw();
     }
@@ -7926,6 +8151,14 @@ impl App {
     }
 
     fn line_drag_motion(&mut self, px: i32, py: i32) {
+        if let Some(d) = self.ui.line_drag.as_mut() {
+            if (px - d.start.0).abs() + (py - d.start.1).abs() > 4 {
+                d.moved = true;
+            }
+            if !d.moved {
+                return;
+            }
+        }
         let t = self.line_drop_target(px, py);
         if let Some(d) = self.ui.line_drag.as_mut() {
             let target = t.map(|(g, i, _)| (g, i));
@@ -7943,6 +8176,18 @@ impl App {
     fn line_drag_drop(&mut self) {
         let Some(d) = self.ui.line_drag.take() else { return };
         self.request_redraw();
+        if !d.moved {
+            // Clique na alça sem arrastar: seleciona a linha (e o que está
+            // recuado sob ela) e abre o menu de ações ao lado.
+            let tab = self.ui.tab();
+            let end = Cursor::new(d.b, tab.line_text(d.b).len());
+            let (_, tab) = self.ui.ed();
+            tab.editor.set_selection(Selection::Normal(Cursor::new(d.a, 0)));
+            tab.editor.set_cursor(end);
+            let grip = self.ui.hits.line_grip.map(|(r, _)| r).unwrap_or_default();
+            self.open_ctx(grip.right(), grip.y);
+            return;
+        }
         let Some((gap, indent)) = d.target else { return };
         let (a, b) = (d.a, d.b);
         let tab = self.ui.tab();
@@ -8612,8 +8857,9 @@ impl App {
                 Keysym::Up => self.move_line(-1),
                 Keysym::Down => self.move_line(1),
                 // Alt+←/→: página anterior/seguinte; Ctrl+Alt+N: página nova.
-                Keysym::Left if cur > 0 => self.switch_page(cur - 1),
-                Keysym::Right => self.switch_page(cur + 1),
+                Keysym::Left if cur > 0 => self.go_page(cur - 1),
+                Keysym::Right => self.go_page(cur + 1),
+                _ if matches!(ch, Some('1'..='9')) && !m.ctrl => self.go_page(ch.unwrap() as usize - '1' as usize),
                 _ if m.ctrl && ch == Some('n') => self.new_page(false),
                 _ => {}
             }
@@ -8906,6 +9152,30 @@ impl App {
             self.line_drag_motion(px, py);
             return;
         }
+        if let Some(d) = self.ui.bar_drag {
+            self.ui.hover = (px, py);
+            self.bar_drag_to(d, px, py);
+            return;
+        }
+        // Realce das barras de rolagem e das lixeiras de página ao passar o mouse.
+        {
+            let h = &self.ui.hits;
+            let near = |b: &Option<ScrollBar>, p: (i32, i32)| b.is_some_and(|b| Rect::new(b.track.x - 4, b.track.y - 4, b.track.w + 8, b.track.h + 8).contains(p.0, p.1));
+            let was = self.ui.hover;
+            let changed = near(&h.hbar, was) != near(&h.hbar, (px, py))
+                || near(&h.vbar, was) != near(&h.vbar, (px, py))
+                || h.page_trash.iter().any(|(r, _)| r.contains(was.0, was.1) != r.contains(px, py))
+                || (h.pages.len() > 1 && h.pages.iter().any(|(r, _)| r.contains(was.0, was.1) != r.contains(px, py)));
+            let on_ui = near(&h.hbar, (px, py)) || near(&h.vbar, (px, py)) || h.page_trash.iter().any(|(r, _)| r.contains(px, py));
+            if changed {
+                self.request_redraw();
+            }
+            if on_ui {
+                self.ui.hover = (px, py);
+                self.set_cursor_icon(CursorIcon::Default);
+                return;
+            }
+        }
         // Linha sob o mouse: mostra a alça ⠿ (de uma margem à outra da página).
         let line_hover = if self.ui.list_open || self.pointer_down || self.ui.draw_ed.is_some() {
             None
@@ -9196,6 +9466,23 @@ impl App {
                 self.set_cursor_icon(CursorIcon::Grab);
                 return;
             }
+            if self.bar_press(px, py) {
+                return;
+            }
+            if let Some(&(_, pi)) = self.ui.hits.page_trash.iter().find(|(r, _)| r.contains(px, py)) {
+                let armed = self.ui.page_trash_armed.is_some_and(|(p, t)| p == pi && t.elapsed() < PAGE_TRASH_CONFIRM);
+                if armed {
+                    self.ui.page_trash_armed = None;
+                    self.delete_page_at(pi);
+                } else {
+                    self.ui.page_trash_armed = Some((pi, Instant::now()));
+                    self.request_redraw();
+                }
+                return;
+            }
+            if self.ui.page_trash_armed.take().is_some() {
+                self.request_redraw();
+            }
             if let Some((_, l)) = self.ui.hits.line_grip.filter(|(r, _)| r.contains(px, py)) {
                 self.line_drag_start(l);
                 return;
@@ -9337,6 +9624,11 @@ impl App {
             let p = self.draw_units(px, py).unwrap_or_default();
             let out = self.ui.draw_ed.as_mut().map(|d| d.ed.release(p)).unwrap_or_default();
             self.draw_out(out);
+            return;
+        }
+        if button == BTN_LEFT && self.ui.bar_drag.take().is_some() {
+            self.request_redraw();
+            self.on_pointer_motion();
             return;
         }
         if button == BTN_LEFT && self.ui.line_drag.is_some() {
