@@ -36,6 +36,6 @@ modules:
     sources:
       - type: git
         url: https://github.com/tevoetals/fastnotes.git
-        tag: v0.7.1
-        commit: 1d7a1a4d5c99b04d60e98797191f6557e34273fa
+        tag: v0.8.0
+        commit: cfb01bf23aac0281b475972df0f0d46aaeeb2b0c
       - cargo-sources.json
